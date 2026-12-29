@@ -1,5 +1,6 @@
 # Machine-specific surveys and generated packages
 /reports/
+observations.jsonl
 *.html
 *.json
 *.zip

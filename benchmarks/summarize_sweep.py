@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from summarize_engram import FIELDS, FLOATS, INTS, validate_observation  # noqa: E402
 
 MEMORY = ["nonfile_gib", "swapped_gib"]
-LEVELS = ("158", "128", "96", "64", "32", "1")
+LEVELS = ("158", "128", "96", "64", "32", "16", "8", "1")
 
 
 def from_logs(files):

@@ -23,7 +23,8 @@ M = 1 << 20
 PAGE = 4096
 MODEL = "deepseek-v4.1-flash-1214-fitq"
 LIMITS = (98305581056, 98308272128)
-LEVELS = ("1", "32", "64", "96", "128", "158")
+LEVELS = ("1", "8", "16", "32", "64", "96", "128", "158")
+MIN_AVAILABLE = 16
 CLOCK = time.monotonic
 LIB = ctypes.CDLL(None, use_errno=True)
 
@@ -33,12 +34,12 @@ def require(check, reason):
         raise RuntimeError(reason)
 
 
-def api(route, data=None):
+def api(route, data=None, *, timeout=90):
     body = None if data is None else json.dumps(data).encode()
     req = urllib.request.Request(
         "http://127.0.0.1:8121/" + route, data=body, headers={"Content-Type": "application/json"}
     )
-    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=90)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
 
 
 def metrics():
@@ -90,7 +91,12 @@ def check_pressure(current, initial, staging=False):
     avail, free, mem, io, cpu, swap = current
     # Check free pages and available memory independently.
     require(
-        avail >= 16 and free >= 2 and mem < 0.25 and (staging or io < 5) and cpu < 10 and swap == initial[-1],
+        avail >= MIN_AVAILABLE
+        and free >= 2
+        and mem < 0.25
+        and (staging or io < 5)
+        and cpu < 10
+        and swap == initial[-1],
         f"Host pressure or swap activity {avail:.2f} {free:.2f} {mem} {io} {cpu}",
     )
 
@@ -157,7 +163,14 @@ class Table:
 def residency_goal(target):
     if target == "full":
         return sum(LIMITS) / G
-    require(target in LEVELS, "Unsupported residency")
+    require(
+        isinstance(target, str)
+        and target.isascii()
+        and target.isdecimal()
+        and 1 <= int(target) <= 183
+        and str(int(target)) == target,
+        "Unsupported residency",
+    )
     return int(target)
 
 
@@ -174,7 +187,7 @@ def evict_tail(tables, target, base, initial):
             os.posix_fadvise(t.fd, lo, t.end - lo, os.POSIX_FADV_DONTNEED)
 
 
-def host_room(holder, target):
+def verified_hold(holder, target):
     held = 0
     if holder is not None:
         info = json.loads(holder.read_text())
@@ -191,8 +204,13 @@ def host_room(holder, target):
             "Holder unverified or outside expected range",
         )
         held = size / G
+    return held
+
+
+def host_room(holder, target):
+    held = verified_hold(holder, target)
     goal = residency_goal(target)
-    require(health()[0] + held >= 16 + goal, "Insufficient margin to keep this residency")
+    require(health()[0] + held >= MIN_AVAILABLE + goal, "Insufficient margin to keep this residency")
     return held
 
 
@@ -322,12 +340,18 @@ def prepare(tables, target, holder):
     return now
 
 
-def prompt(seed, slot, n):
-    rng = random.Random(f"{seed}:{slot}")
+def prompt(seed, slot, n, *, variant=None):
+    key = f"{seed}:{slot}"
+    rng = random.Random(key if variant is None else f"{key}:{variant}")
     records = "\n".join(
         f"module {i:06} label {rng.getrandbits(48):012x} build {rng.randrange(10000)}" for i in range(n // 10)
     )
     task = "Write a complete Python parser for the manifest above. Validate rows, filter by build number, sort and export a CSV. Include extensive unit tests. Output source only."
+    if variant is not None:
+        records = f"Audit key {audit_key(seed, slot)}\n" + records
+        task = "Begin your answer with the exact audit key from the first record. " + task.removesuffix(
+            " Output source only."
+        )
     body = dict(
         model=MODEL,
         messages=[dict(role="user", content=records + "\n\n" + task)],
@@ -339,7 +363,11 @@ def prompt(seed, slot, n):
     return ids[: n - 128] + ids[-128:]
 
 
-def request(tokens, limit, barrier):
+def audit_key(seed, slot):
+    return hashlib.sha256(f"manifest:{seed}:{slot}".encode()).hexdigest()[:12]
+
+
+def request(tokens, limit, barrier, timeout=90, first=None, key=None):
     data = dict(
         model=MODEL,
         prompt=tokens,
@@ -358,7 +386,7 @@ def request(tokens, limit, barrier):
     done = False
     barrier.wait(timeout=10)
     start = CLOCK()
-    with api("v1/completions", data) as f:
+    with api("v1/completions", data, timeout=timeout) as f:
         for line in f:
             if not line.startswith(b"data: "):
                 continue
@@ -373,6 +401,8 @@ def request(tokens, limit, barrier):
                 if choice.get("text"):
                     stamps.append(CLOCK())
                     answer.append(choice["text"])
+                    if first is not None:
+                        first.set()
     require(
         done
         and reason == "length"
@@ -382,35 +412,59 @@ def request(tokens, limit, barrier):
         and len(stamps) > 1,
         "Incomplete response",
     )
-    return start, stamps, CLOCK(), hashlib.sha256("".join(answer).encode()).hexdigest()
+    text = "".join(answer)
+    return start, stamps, CLOCK(), hashlib.sha256(text.encode()).hexdigest(), key is None or key in text[:256]
 
 
-def measure(tables, seed, n, limit, count, label):
+def streams(prompts, limits, timeout, mixed, keys):
+    """In a join trial, start the fourth client only after the other three stream."""
+    count = len(prompts)
+    require(not mixed or count == 4, "A join requires four clients")
+    barrier = threading.Barrier(count - int(mixed))
+    started = [threading.Event() for _ in range(count)]
+    with ThreadPoolExecutor(count) as pool:
+        jobs = []
+        for i, tokens in enumerate(prompts):
+            if mixed and i == 3:
+                for event in started[:3]:
+                    require(event.wait(timeout), "Missing stream before join")
+                require(not any(job.done() for job in jobs), "An incumbent finished before the join")
+                barrier = threading.Barrier(1)
+            jobs.append(pool.submit(request, tokens, limits[i], barrier, timeout, started[i], keys[i]))
+        rows = [job.result() for job in jobs]
+    if mixed:
+        require(
+            all(ts[0] <= rows[3][0] < ts[-1] for _, ts, *_ in rows[:3]), "No three-stream overlap at join"
+        )
+    return rows
+
+
+def measure(tables, seed, n, limit, count, label, *, variant=None, mixed=False, timeout=90):
     initial = health()
     base = metrics()
     guard(base, initial)
-    prompts = [prompt(seed, i, n) for i in range(count)]
-    if label in LEVELS:
+    inputs = [4096] * 3 + [n] if mixed else [n] * count
+    limits = [8192] * 3 + [limit] if mixed else [limit] * count
+    prompts = [prompt(seed, i, length, variant=variant) for i, length in enumerate(inputs)]
+    keys = [audit_key(seed, i) if variant is not None else None for i in range(count)]
+    if label not in ("full", "observe"):
         evict_tail(tables, label, base, initial)
     pre = report_residency(tables)
     if label != "observe":
         require(abs(pre - residency_goal(label)) < 0.05, "Residency drift")
     guard(base, initial)
     reads = workers()
-    barrier = threading.Barrier(count)
-    with ThreadPoolExecutor(count) as pool:
-        jobs = [pool.submit(request, p, limit, barrier) for p in prompts]
-        rows = [j.result() for j in jobs]
+    rows = streams(prompts, limits, timeout, mixed, keys)
     after = workers()
     end_health = health()
     require(reads.keys() == after.keys() and all(after[p] >= r for p, r in reads.items()), "Workers changed")
     for _ in range(15):
         last = metrics()
         delta = {k: last[k] - base[k] for k in base}
-        if delta["request_success_total"] >= count and delta["generation_tokens_total"] >= count * limit:
+        if delta["request_success_total"] >= count and delta["generation_tokens_total"] >= sum(limits):
             break
         time.sleep(0.2)
-    gaps = sorted((b - a) * 1000 for _, ts, _, _ in rows for a, b in zip(ts, ts[1:]))
+    gaps = sorted((b - a) * 1000 for _, ts, *_ in rows for a, b in zip(ts, ts[1:]))
     wall = max(x[2] for x in rows) - min(x[0] for x in rows)
     first = max(x[1][0] - x[0] for x in rows)
     decode = max(x[1][-1] for x in rows) - min(x[1][0] for x in rows)
@@ -426,8 +480,9 @@ def measure(tables, seed, n, limit, count, label):
         reads_mib=round((sum(after.values()) - sum(reads.values())) / M, 4),
         ttft_ms=round(1000 * first, 3),
         wall_s=round(wall, 5),
-        wall_tps=round(count * limit / wall, 3),
-        decode_tps=round(count * (limit - 1) / decode, 3),
+        wall_tps=round(sum(limits) / wall, 3),
+        decode_tps=round((sum(limits) - count) / decode, 3),
+        gap99_ms=round(gaps[math.ceil(len(gaps) * 0.99) - 1], 3),
         gap95_ms=round(gaps[math.ceil(len(gaps) * 0.95) - 1], 3),
         max_gap_ms=round(max(gaps), 3),
         accepted=delta["spec_decode_num_accepted_tokens_total"],
@@ -440,6 +495,21 @@ def measure(tables, seed, n, limit, count, label):
         cpu_psi=end_health[4],
         **worker_memory(after),
     )
+    if variant is not None:
+        entry.update(
+            recalled=sum(x[4] for x in rows),
+            inputs=inputs,
+            limits=limits,
+            per_client_tps=[round((k - 1) / (x[1][-1] - x[1][0]), 3) for k, x in zip(limits, rows)],
+        )
+    if mixed:
+        join = rows[3][0]
+        pauses = sorted((b - a) * 1000 for _, ts, *_ in rows[:3] for a, b in zip(ts, ts[1:]) if b >= join)
+        entry.update(
+            incumbent_p99_ms=round(pauses[math.ceil(0.99 * len(pauses)) - 1], 3),
+            incumbent_max_ms=round(max(pauses), 3),
+            join_ttft_ms=round((rows[3][1][0] - join) * 1000, 3),
+        )
     try:
         check_pressure(end_health, initial)
     except RuntimeError:
@@ -449,8 +519,8 @@ def measure(tables, seed, n, limit, count, label):
     entry["valid"] = (
         not build_active()
         and not any(entry[k] for k in ("preempt", "prefix", "swap_out"))
-        and delta["generation_tokens_total"] == count * limit
-        and delta["prompt_tokens_total"] == count * n
+        and delta["generation_tokens_total"] == sum(limits)
+        and delta["prompt_tokens_total"] == sum(inputs)
         and delta["request_success_total"] == count
         and not last["num_requests_running"]
         and not last["num_requests_waiting"]

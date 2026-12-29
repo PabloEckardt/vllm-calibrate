@@ -94,6 +94,18 @@ python3 -IB "$PWD/benchmarks/summarize_sweep.py"
 
 The separate live benchmark sends synthetic requests and can change the residency of two model files when explicitly enabled. The standard CLI and its optional read probe never perform those experiments.
 
+## Plan an adaptive 12-hour RAM study
+
+The [qualification protocol](benchmarks/qualification.md) sizes the Engram sweep to available RAM and cgroup headroom. It reserves five hours for maximum-context tests and one hour for restoring the session and reporting. The report compares tokens/s and latency against a fixed reference and evaluates 99%, 95% and 90% throughput targets.
+
+Preview a smaller machine from the checkout root. This example uses assumed overhead and requires no server.
+
+```sh
+python3 -IB "$PWD/benchmarks/qualification.py" --ram-gib 128 --overhead-gib 45
+```
+
+Live operation requires a separate explicit request, an idle matching E2 deployment and the permissions described in the protocol. A projected cache budget cannot demonstrate that the machine can start the model.
+
 ## Screen measured experiments
 
 The following example uses **synthetic data** to demonstrate why a candidate with better throughput but longer stream pauses can lose.

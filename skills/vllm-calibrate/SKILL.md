@@ -19,6 +19,10 @@ Start with the user's workload and the target server. Keep production available.
 
 For a RAM tradeoff, distinguish the verified lock from resident lookup pages and worker cache hits. Compare first-token latency, wall and decode throughput, pauses and worker disk reads. Separate first exposure and repeated prompts. A new KV salt can force prefill while the worker row cache stays warm. The [reference notes](references/fitq-v2.md) include measurements from 1 through 158 GiB. For minimum-RAM questions, report starting and ending residency, other container memory, existing swap and the launcher's available-memory threshold. Distinguish a smaller cache on a running server from a cold start on a smaller machine. The repository's separate live benchmark changes cache state and sends requests. Use it only for an explicitly authorized experiment on an idle matching deployment.
 
+## Adaptive 12-hour study
+
+Use the repository's [qualification protocol](https://github.com/PabloEckardt/vllm-calibrate/blob/main/benchmarks/qualification.md) for the four-agent 256K study. The standalone skill contains only the survey tool. The study defaults to an offline plan. Do not execute or schedule a live study until the operator requests it. During an authorized run use the measured RAM budget, a fixed reference, pressure checks and the recovery window. Label partial references. Report paired throughput and the smallest tested footprint meeting each threshold. Withhold decisions for incomplete runs or insufficient matched trials.
+
 ## Interpret and validate
 
 Read the [EPYC case study and trial protocol](references/fitq-v2.md) for replicated experiments or custom transport and scheduler work. Lead with blockers and the first experiment. Report the measured device order, active PCIe speeds, peer matrix, available host memory, disk load, proposed batch sizes and excluded trials. When the rig already serves E2, keep that profile as the control. Separate supported engine arguments, matching-fork experiments and host policy. Keep other processes' GPU reservations, memory margins, link stability mitigations and existing workload limits in place.
