@@ -1,0 +1,6 @@
+#!/bin/sh
+# Keep this launcher local when invoked from a checkout with transparent remote execution.
+set -eu
+export FX_BYPASS=1
+base=$(dirname "$(realpath "$0")")
+exec python3 -IB "$base/../skills/vllm-calibrate/scripts/vllm_calibrate.py" "$@"

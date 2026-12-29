@@ -1,0 +1,44 @@
+# What transferred from the EPYC trials
+
+## Compare like with like
+
+The original profile is the original **local 1214 FitQ SM80 stack**. It already had three A100s, SSD Engrams, a 4 GiB per-worker row cache, decode graphs, prefix caching and the five-position DSpark drafter. Treat it as a historical control, never as an upstream vLLM default.
+
+| Matched EPYC workload | Original | V1 | V2 |
+|---|---:|---:|---:|
+| 1 × 4,096 warm decode, combined tokens/s | 147.67 | 136.40 | 172.59 |
+| 4 × 4,096 warm decode, combined tokens/s | 173.42 | 171.44 | 247.63 |
+| 4 × 32,768 warm decode, combined tokens/s | 172.59 | 183.94 | 255.76 |
+| 4 × 32,768 cold slowest first token, seconds | 143.14 | 164.86 | 80.33 |
+
+Each warm number is the median of two greedy 512-token trials. Subtract one token per stream from total completions and divide by the interval from earliest first token to latest last token. This metric differs from simultaneous-only throughput and end-to-end wall throughput. Cold recall has independent histories and zero KV prefix hits. The table summarizes the original study. The raw runs and fork-specific engine are outside this repository.
+
+## Trial order
+
+1. Save the baseline image, arguments, device order, error counters, workload and rollback command. Measure with one client and the target concurrency. Separate fresh prompts from reused prefixes. Force equal lengths only for speed trials. Include a natural-length correctness test.
+2. Fit memory before chasing speed. Check the smallest rank, model divisibility, graph and scratch peaks, and actual cache allocation. Sweep the batch-token budget with chunked prefill enabled and the same sequence limit. The original EPYC profile used 2,048 tokens and 0.968 GPU utilization. V1 and V2 used 1,024 and 0.982 after validating peaks on dedicated GPUs. Do not transfer that fraction blindly. Use the [engine argument reference](https://docs.vllm.ai/en/stable/configuration/engine_args/) and [optimization guide](https://docs.vllm.ai/en/stable/configuration/optimization/) together with the installed build's help.
+3. V1 increased the measured cache pool per rank from 39,063 to 61,440 pages of 64 KiB, bounded prefill tiles at 128 MiB, compacted the model-specific sparse index, scheduled fair cohorts and warmed up collectives via NCCL. Four independent 262,144-token prompts plus 8,192 reply tokens each need 58,928 pages in the verified V2 geometry. V1 primarily secured capacity. Some short tests slowed down.
+4. V2 targeted unequal host-staged links with peer reads unavailable. Re-measure on the intended devices with all other jobs off those GPUs. Compare native collectives and custom routes across message sizes. Include cancellation and near-tie bit tests. The EPYC attention path transmits rounded BF16 partials and accumulates in FP32 in fixed order. A faster middle rank can gather and redistribute to reduce narrow-link traffic. Qualify per-size routes, retain fallback and retest prefill overlap. The largest qualified case was 10 MiB. None of these kernels is installed by the calibrator.
+5. With a matching fork, measure cost for verified widths 1–5 at one through four clients. Compare expected emitted tokens per millisecond using observed prefix survival. V2 switched for a 3.5% advantage and periodically probed full width. For three active streams joined by a long prompt, compare 384 and 512 rows with zero extra gap. The selected 384-row mixed cap is distinct from the 1,024-token step budget.
+6. Test long independent contexts, cache misses during other disk activity, increasingly concurrent traffic and a real editing task. Watch first-token time, p95 gaps, request counts, preemptions, swap activity, read latency and hardware errors. EPYC recovered all twelve lookup labels but missed two of four unassisted Pi edits. A capacity pass alone cannot prove quality. Restore the saved baseline on failed validation.
+7. Treat the 158 GiB protected Engram target as a later shared-host policy. It leaves about 25 GiB of lookup rows reclaimable. Count resident and locked pages only once. The helper can have a 183.11 GiB locking allowance even when it holds zero pages. This was not the source of the V2 throughput numbers.
+
+## Sanity checks for a new machine
+
+- Collect an idle snapshot and another during normal inference. The PCIe ceiling is the negotiated line rate after encoding in one direction. Telemetry samples real traffic. Neither gives a measured end-to-end GPU collective bandwidth. Check the selected GPUs' NUMA nodes, rank order and link stability. Exclude unrelated devices.
+- Treat a high disk busy fraction as a reason to repeat. Correlate latency with model lookups, host I/O pressure, concurrent writes and swap activity. A direct random read bypasses the ordinary file-cache path and estimates part of the miss cost. A hit in a worker's row cache avoids that lookup. A row-cache miss may still hit the Linux page cache.
+- For a shared FitQ host, the rough lock budget is the smaller of the row target after lending and available RAM plus verified locked rows minus the reserve. Use only a matching session and a verified holder. Cap it further for a constrained collector. Never add the whole page cache. The host margin and row target are planning inputs. Preserve the live pressure guard.
+- For the tested FitQ geometry reserve 64 pages per rank plus each client's full-context groups, 43 sliding groups and three circular pages. For 4 × (262,144 + 8,192), a 1,024-token step needs 58,928 pages. A 2,048-token step needs 64,432, which exceeds the 61,440-page launch pool. Smaller steps can improve admission at a cost in prompt latency. Remeasure the pool whenever the step changes.
+- Screen other models using their own KV profiler. With full attention, a useful lower bound is independent clients times prompt plus reply. Account separately for alignment, allocation overhead and lookahead. Never reuse the 1214 page formula on a different architecture.
+
+## Compare local runs
+
+Supply one CSV row per profile, workload and pair. Use these headers.
+
+```csv
+profile,workload,pair,tps,ttft_ms,p95_gap_ms,correct,preemptions,errors
+```
+
+Use `baseline` for the control. Within a pair, match inputs, clocks, decoding policy and the operating conditions above. Use at least three matched pairs per workload. Interleave profile order. Mark correctness as 1 only when the expected output or task checks passed. Include timeouts, hardware faults and OOMs in errors. Retain failed rows. Compare median paired ratios per workload and the geometric mean across workloads. The screening thresholds printed by the program are starting points for discussion. Retest the winner on independent inputs before promotion.
+
+[NVIDIA's telemetry guide](https://docs.nvidia.com/deploy/nvidia-smi/index.html) distinguishes current and maximum PCIe links. Recheck under load before diagnosing a link. A negotiated transport ceiling and an observed traffic rate are different measurements.

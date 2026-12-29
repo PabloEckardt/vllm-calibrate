@@ -1,0 +1,4 @@
+interface:
+  display_name: "vLLM Calibrator"
+  short_description: "Measure a Linux GPU rig and plan vLLM tuning trials"
+  default_prompt: "Use $vllm-calibrate to measure my inference rig and recommend a validation plan for vLLM."
