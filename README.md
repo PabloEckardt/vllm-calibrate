@@ -1,126 +1,138 @@
 # vLLM Calibrator
 
-A proof of concept for choosing the next vLLM experiment from measured hardware and a workload. The CLI and the Codex skill share one Python program. It produces an ordered recommendation, an optional offline HTML report with a FitQ cache calculator, and a replayable JSON survey. It never starts a model or changes a live configuration.
+A proof of concept for choosing the next vLLM experiment from measured hardware and a workload. It surveys a Linux NVIDIA host, prints an ordered recommendation, and can save an offline HTML report and a replayable JSON survey. It never starts a model or changes a live configuration.
 
-## Quick start
+Use it as a command-line tool or as a skill for Claude Code or Codex. All three run the same [Python program](skills/vllm-calibrate/scripts/vllm_calibrate.py), which uses only the standard library.
 
-Use Python 3.10 or later on a Linux NVIDIA host, or run the survey from another machine over SSH. The [collector](skills/vllm-calibrate/scripts/vllm_calibrate.py) uses only the Python standard library. It reads available Linux counters and uses NVIDIA’s `nvidia-smi` for GPU measurements.
+## Requirements
 
-Start in the root of a checkout. These examples use `gpu-box` as a placeholder for an existing SSH alias with a verified host key and non-interactive access. Omit `--ssh gpu-box` when running on the Linux target itself. The SSH mode streams the collector over standard input and leaves the reports on the calling machine.
+- **Target:** Linux with Python 3.10 or later and `nvidia-smi`.
+- **Your machine:** the target itself, or any machine with Python 3.10 or later and SSH access to it. SSH needs a verified host key and key-based login. Nothing is installed on the target.
+
+## Install
+
+### Claude Code
 
 ```sh
-export CALIBRATOR="$PWD"
-export PATH="$CALIBRATOR/bin:$PATH"
-vllm-calibrate --help
-vllm-calibrate --ssh gpu-box
+claude plugin marketplace add PabloEckardt/vllm-calibrate
+claude plugin install vllm-calibrate@vllm-calibrate
 ```
 
-To use the [Codex skill](skills/vllm-calibrate/SKILL.md), install the entire skill directory with its script and references. From a standalone checkout, a personal symlink is sufficient if the destination is unused.
+Or link the skill from a checkout, if that name is unused:
+
+```sh
+mkdir -p "$HOME/.claude/skills"
+ln -s "$PWD/skills/vllm-calibrate" "$HOME/.claude/skills/vllm-calibrate"
+```
+
+Then ask in plain words: “Can gpu-box serve four users with 8K prompts and 1K replies?”
+
+### Codex
 
 ```sh
 mkdir -p "$HOME/.agents/skills"
-ln -s "$CALIBRATOR/skills/vllm-calibrate" "$HOME/.agents/skills/vllm-calibrate"
+ln -s "$PWD/skills/vllm-calibrate" "$HOME/.agents/skills/vllm-calibrate"
 ```
 
-In a new session, ask Codex to “Use $vllm-calibrate to survey gpu-box and check four independent 8K prompts with 1K replies.”
+In a new session: “Use $vllm-calibrate to survey gpu-box and check four independent 8K prompts with 1K replies.”
 
-## Measure and replay
+### Command line
 
-For an optional memory copy and short read test, choose a quiet window. Replace the example storage path with an existing large, regular model file on the target.
+From the root of a checkout:
 
 ```sh
-mkdir -p "$CALIBRATOR/reports"
-vllm-calibrate --ssh gpu-box --profile stock --probe \
+export PATH="$PWD/bin:$PATH"
+vllm-calibrate --help
+```
+
+## Survey a host
+
+`gpu-box` stands for your SSH alias. Omit `--ssh gpu-box` when running on the target.
+
+```sh
+vllm-calibrate --ssh gpu-box --clients 4 --prompt-tokens 8192 --reply-tokens 1024
+```
+
+Add what you know about the deployment for a firmer answer. Replace every value with your own.
+
+```sh
+vllm-calibrate --ssh gpu-box --gpus 0,1 --port 8000 \
   --storage /srv/models/example/model-00001-of-00002.safetensors \
-  --save "$CALIBRATOR/reports/idle.json" \
-  --html "$CALIBRATOR/reports/idle.html"
+  --model-gib 48 --kv-capacity 65536 \
+  --clients 4 --prompt-tokens 8192 --reply-tokens 1024
 ```
 
-Use new output names for every capture. The HTML opens locally without a server. Recalculate a larger reply budget from a saved snapshot without contacting the target.
+- `--gpus` lists devices in tensor-rank order.
+- `--model-gib` is the total weight size held on the GPUs. Exclude CPU and SSD offload. The report illustrates even sharding at 0.90 memory utilization.
+- `--kv-capacity` is one replica's `GPU KV cache size` from the vLLM startup log, without commas. Do not multiply it by GPU count. It applies to full-attention models only.
+- `--seconds` sets the sampling window, from 1 to 30. `--port 0` disables HTTP. Metrics must be readable on the target's loopback address without authentication.
+
+## Save, replay and compare
+
+Use a new output name for every capture. Existing files are never overwritten.
 
 ```sh
-vllm-calibrate --snapshot "$CALIBRATOR/reports/idle.json" \
-  --clients 4 --prompt-tokens 8192 --reply-tokens 2048
+mkdir -p reports
+vllm-calibrate --ssh gpu-box --save reports/idle.json --html reports/idle.html
+vllm-calibrate --snapshot reports/idle.json --clients 4 --prompt-tokens 8192 --reply-tokens 2048
 ```
 
-Add `--compare` with one or more other snapshots, one flag per file, to compare pressure, memory protection, generated tokens, GPU traffic and disk use on the same host, model profile, GPU order and storage path. The primary capture drives the advice. Comparison samples can show contention but do not establish causation.
+Add `--compare` once per extra snapshot from the same host, GPU order and storage path. The primary capture drives the advice. Comparisons can show contention but do not establish its cause.
 
-## Specify a workload
-
-Example for a hypothetical Linux host named `inference`. Replace the device order, model size, storage path and measured capacity. The example file is on that target.
-
-```sh
-vllm-calibrate --ssh inference --profile stock \
-  --gpus 0,1 --port 8000 --storage /srv/models/example/model-00001-of-00002.safetensors \
-  --model-gib 48 --kv-capacity 65536 --clients 4 --prompt-tokens 8192 --reply-tokens 1024
-```
-
-- Select devices in tensor-rank order. `--model-gib` means the total device-resident weight size across the replica. Exclude CPU and SSD offload. The report illustrates even sharding and a 0.90 trial fraction. Confirm model divisibility, asymmetric ranks, graph capture, temporary buffers and KV headroom.
-- Supply the replica's startup KV token count for ordinary full-attention models only. Do not multiply by GPU count. Otherwise the tool calls for measurement. Check independent histories with output and allocator margin at each new batch size.
-- Auto mode identifies the specific EPYC model ID. The matching-fork path checks for three 80 GB class SM80 GPUs and matches live workers, session and launch record where available. Unverified pool sizes are labeled projections. `--reserve-gib 16` and `--lend-gib 25` control the FitQ planning ceiling. The program does not lock, unlock or allocate Engram tables.
-- Use `--seconds` from 1 to 30 for the passive sampling window. `--port 0` disables HTTP. Metrics require unauthenticated loopback access. Missing counters, protected endpoints and unsupported drivers reduce confidence. `--json` includes telemetry such as individual GPU link maxima, NUMA IDs, power limits and temperature.
+Surveys can include hostnames, storage paths and model names. Review them before sharing.
 
 ## What the survey measures
 
-| Area | Observation | What to do with it |
+| Area | Observation | Use |
 |---|---|---|
-| CPU and RAM | Affinity, cores, NUMA, load, memory available, locked memory, cgroup limits, pressure and swap deltas | Separate paging and build contention from a slow inference step. |
-| SSD | Filesystem, backing devices through LVM and encryption, negotiated links, space, activity and request times | Compare a quiet interval with representative load. The whole device may include unrelated work. |
-| PCIe and GPUs | Selected ranks, per-card free and total memory, negotiated generation and width, corrected-error changes, traffic sample, peer-read status | Use the narrowest link and peer matrix to choose a collective experiment. Verify during actual inference. |
-| vLLM | Running and queued requests, changes in token and preemption counters, FitQ launch settings and verified holder when available | Check feasibility before scheduling a paired trial. A short sample is unsuitable as an end-to-end throughput benchmark. |
+| CPU and RAM | Cores, NUMA, load, available and locked memory, cgroup limits, pressure, swap | Separate paging and other jobs from a slow inference step. |
+| Storage | Filesystem, backing devices through LVM and encryption, links, space, activity, request times | Compare a quiet interval with normal load. Counters cover the whole device. |
+| PCIe and GPUs | Memory, link generation and width, corrected errors, sampled traffic, peer access | Find the narrowest link. Verify it during real inference. |
+| vLLM | Running and queued requests, token and preemption counters, worker placement | Check feasibility before a trial. This is not a throughput benchmark. |
 
-`--probe` adds five copies of 64 MiB between two memory buffers, then up to 32 sequential 1 MiB reads and 64 random aligned 4 KiB reads at queue depth one. It uses an existing regular, non-sparse local file, opened read-only with direct I/O. It skips unsupported paths. The read loop checks a six-second budget between operations. A blocking system call can exceed that budget. The copy includes cache effects. During direct reads the CLI also records process read accounting and block counters. Physical I/O sizes and timings may differ because of split requests, filesystem metadata and unrelated activity. Use these short samples to choose the next measurement. Peak DRAM and SSD performance require dedicated benchmarks. No GPU buffers, model requests, bulk reads, cache flushes, disk writes or privileged operations are required.
+## The optional probe
 
-The probe defers on observed serving traffic, uncertain counters for a detected service, elevated GPU activity, swap movement, low memory or pressure. CPU pressure of 10% or more defers the probe. A device at least 25% busy skips direct reads. The guards are heuristics. Choose a quiet window and keep normal monitoring in place. The survey data can include local hostnames, storage paths and model identifiers. Review before sharing.
+`--probe` takes a short memory and disk sample. Choose a quiet window and point `--storage` at a large, regular model file on the target.
 
-## What the V2 improvement means
+It makes five 64 MiB memory copies, then up to 32 sequential 1 MiB reads and 64 random 4 KiB reads with direct I/O. It never writes to disk, flushes caches, allocates GPU memory or sends requests.
 
-The historical control was already a custom DeepSeek 1214 FitQ stack. On EPYC, the four-client warm 4K combined decode rate went from 173.42 to 171.44 to 247.63 tokens/s across original, V1 and V2. V1 made more cache space usable. V2 also changed reductions, overlap, speculative width and mixed scheduling. Ordinary vLLM arguments cover only a subset. The [study and comparison protocol](skills/vllm-calibrate/references/fitq-v2.md) distinguish portable trials from work requiring a matching engine fork. No percentage is predicted for another machine.
+The probe defers when it sees serving traffic, GPU activity, swapping, low memory or host pressure. It also defers when a GPU appears to be in use and vLLM's counters cannot confirm that it is idle. These checks are heuristics. The results help choose the next measurement and are not peak hardware figures.
 
-## Engram memory benchmark
+## Profiles for specific models and weight formats
 
-On the shared EPYC server, evicting 25.11 GiB of Engram rows cost about **2–2.5% end-to-end throughput** by workload when the reduced run saw the input first. Repeated single-client prompts saw little change. Leaving those rows reclaimable lets the OS keep them hot when memory is available.
-
-[Read the paired 158 vs 183.11 GiB study](benchmarks/README.md) or [inspect the individual measurements](benchmarks/engram-epyc.csv). The study measures prompt latency, streaming gaps, generation throughput and worker storage reads. It separates new inputs from repeated ones and includes a full-RAM repeat as a control. These data apply to one custom FitQ server.
-
-The [lower-RAM sweep](benchmarks/low-ram.md) extends the test down to 1 GiB of resident Engram rows. It reports first-request and repeat performance at six footprints, the container's other RAM and the separate startup requirement. The 1 GiB figure describes cached rows at the start of a request on an already loaded server.
-
-Recompute the results with no server or GPU from the checkout root.
+Reports use general vLLM advice unless you pass `--profile`. A profile is a JSON file that adds a model's hardware limits, KV cache formula and extra experiments.
 
 ```sh
-python3 -IB "$PWD/benchmarks/summarize_engram.py"
-python3 -IB "$PWD/benchmarks/summarize_sweep.py"
+vllm-calibrate --ssh gpu-box --profile ./my-fp8-model.json
 ```
 
-The separate live benchmark sends synthetic requests and can change the residency of two model files when explicitly enabled. The standard CLI and its optional read probe never perform those experiments.
+[Adding a profile](skills/vllm-calibrate/references/adding-profiles.md) has a template and the hardware limits of common formats such as FP8, INT4, AWQ, GPTQ and NVFP4. You can also ask Claude or Codex to write one for your model.
 
-## Plan an adaptive 12-hour RAM study
+One profile is bundled. `--profile fitq` covers a DeepSeek V4.1 Flash checkpoint on a custom vLLM fork. It is a worked example unless you run that exact setup.
 
-The [qualification protocol](benchmarks/qualification.md) sizes the Engram sweep to available RAM and cgroup headroom. It reserves five hours for maximum-context tests and one hour for restoring the session and reporting. The report compares tokens/s and latency against a fixed reference and evaluates 99%, 95% and 90% throughput targets.
+- [FitQ case study](skills/vllm-calibrate/references/fitq-v2.md): what changed between builds and what may transfer.
+- [Engram memory benchmark](benchmarks/README.md): on that server, evicting 25.11 GiB of lookup rows cost about 2–2.5% of end-to-end throughput when the reduced run saw the input first. Recompute it offline with `python3 -IB benchmarks/summarize_engram.py`. The separate live benchmark sends requests and can change what is cached, so run it only on an idle, matching server.
+- [Lower-RAM sweep](benchmarks/low-ram.md): the same server with 158 GiB down to 1 GiB of resident lookup rows, plus the memory it needs besides those rows. Recompute it with `python3 -IB benchmarks/summarize_sweep.py`.
+- [Adaptive 12-hour study](benchmarks/qualification.md): a planned test of four 256K clients, sized to available RAM. No results are published yet. Preview the plan for a smaller machine offline with `python3 -IB benchmarks/qualification.py --ram-gib 128 --overhead-gib 45`. Running it live changes a server's memory protection and needs its operator's explicit approval.
 
-Preview a smaller machine from the checkout root. This example uses assumed overhead and requires no server.
+## Rank measured trials
+
+The bundled example uses **synthetic data** to show how a candidate with better throughput but longer pauses can lose.
 
 ```sh
-python3 -IB "$PWD/benchmarks/qualification.py" --ram-gib 128 --overhead-gib 45
+vllm-calibrate --trials examples/paired-trials.csv
 ```
 
-Live operation requires a separate explicit request, an idle matching E2 deployment and the permissions described in the protocol. A projected cache budget cannot demonstrate that the machine can start the model.
+Replace it with your own paired runs. The [trial protocol](skills/vllm-calibrate/references/trial-protocol.md) covers the test order and CSV format. The thresholds are demonstration choices, so retest a winner on new inputs before adopting it.
 
-## Screen measured experiments
+## Development
 
-The following example uses **synthetic data** to demonstrate why a candidate with better throughput but longer stream pauses can lose.
+The tests use temporary fixtures and mock SSH. They need no GPU.
 
 ```sh
-vllm-calibrate \
-  --trials "$CALIBRATOR/examples/paired-trials.csv"
+python3 -IB -m unittest discover -s tests -v
 ```
 
-Replace the example with real paired trials. Keep one row for every workload, pair and profile, including failed runs. Use `baseline` for the control and at least three pairs per workload. Record comparable throughput in tokens/s, time to first token and the p95 inter-token gap in milliseconds. Correctness is 1 or 0. Include preemptions and errors as counts. The scorer compares median ratios with equal workload weights. Its conservative thresholds are demonstration choices. Replay on new inputs before adopting a winning configuration.
+## License
 
-## Offline development checks
-
-Run the unit tests with the checkout variable from the quick start. They use temporary fixtures, mock SSH and require no GPUs.
-
-```sh
-python3 -IB -m unittest discover -s "$CALIBRATOR/tests" -v
-```
+[MIT](LICENSE)

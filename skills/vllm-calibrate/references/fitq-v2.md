@@ -1,4 +1,15 @@
-# What transferred from the EPYC trials
+# FitQ case study
+
+Background for `--profile fitq`. Skip this file for any other model. It describes one server and one custom vLLM fork, neither of which is included here.
+
+- **1214 FitQ:** the `deepseek-v4.1-flash-1214-fitq` checkpoint, run across three 80 GB A100 GPUs (compute capability 8.0, or "SM80").
+- **Engram rows:** 183.11 GiB of lookup tables kept on SSD and cached in host RAM.
+- **Original, V1, V2 (also "E2"):** three successive builds of the fork.
+- **EPYC:** the name of the host used for the study.
+
+Two programs in the repository's `benchmarks/` directory can act on a live server. `engram.py` sends requests and can evict cached model data. `qualification.py --execute` also lowers the server's memory protection for up to 12 hours. Run either one only when the user explicitly asks for that experiment on an idle, matching server.
+
+## What transferred from the trials
 
 ## Compare like with like
 
@@ -34,6 +45,16 @@ The production protection target on this shared host is 158 GiB. Allow the OS to
 The [six-level follow-up](https://github.com/PabloEckardt/vllm-calibrate/blob/main/benchmarks/low-ram.md) reached 1 GiB of resident lookup rows at request start. A 16K request grew that to 1.81 GiB. The server also held about 30.6 GiB outside regular file cache and had 3.8 GiB in swap. The deployment's launcher checks for more than 130 GiB available before startup. Account for launch checks, actual peaks, OS use, other workloads and the pressure reserve separately. The lock protects a minimum while the host has room. It places no upper bound on file residency.
 
 For a memory-first experiment on this stack, try protecting 32 GiB. This leaves 126 GiB more reclaimable than the current policy. The median end-to-end penalty for a fresh 4K prompt compared with its own immediate replay was 9.32% there. The single 16K example took 1.06 s longer than replay. At 1 GiB the corresponding extra time was 1.62 s. Verify long contexts, concurrency and disk pressure before changing production policy.
+
+### Answering a RAM question
+
+- Tell apart the verified lock, the lookup pages resident in RAM and hits in the worker row cache. A new KV salt forces prefill while the worker cache stays warm, so report first exposure and repeated prompts separately.
+- Compare first-token latency, wall and decode throughput, pauses and worker disk reads.
+- For minimum RAM, report starting and ending residency, other container memory, existing swap and the launcher's available-memory threshold. A smaller cache on a running server does not show that a smaller machine can start the model.
+
+### Adaptive 12-hour study
+
+The [qualification protocol](https://github.com/PabloEckardt/vllm-calibrate/blob/main/benchmarks/qualification.md) tests four independent 256K clients at several footprints. It prints an offline plan by default. Do not execute or schedule a live study until the operator requests it. During an authorized run, use the measured RAM budget, a fixed reference, the pressure checks and the recovery window. Label partial references. Report paired throughput and the smallest tested footprint meeting each threshold. Withhold decisions for incomplete runs or too few matched trials.
 
 ## Sanity checks for a new machine
 

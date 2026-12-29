@@ -1,0 +1,8 @@
+{
+  "name": "vllm-calibrate",
+  "version": "0.1.0",
+  "description": "Survey a Linux NVIDIA inference host, plan vLLM tuning trials and rank measured results.",
+  "author": { "name": "Pablo Eckardt" },
+  "repository": "https://github.com/PabloEckardt/vllm-calibrate",
+  "license": "MIT"
+}

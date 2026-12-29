@@ -1,0 +1,12 @@
+{
+  "name": "vllm-calibrate",
+  "description": "vLLM hardware survey and trial planning",
+  "owner": { "name": "Pablo Eckardt" },
+  "plugins": [
+    {
+      "name": "vllm-calibrate",
+      "source": "./",
+      "description": "Survey a Linux NVIDIA inference host, plan vLLM tuning trials and rank measured results."
+    }
+  ]
+}

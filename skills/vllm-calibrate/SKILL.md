@@ -1,32 +1,61 @@
 ---
 name: vllm-calibrate
-description: Inspect a Linux NVIDIA inference machine, identify likely vLLM bottlenecks, and plan or compare calibration trials. Use for GPU placement, PCIe or peer access, SSD-backed tables, host RAM, KV capacity, prefill stalls, speculative decoding and the EPYC FitQ V1/V2 tuning path.
+description: Survey a Linux NVIDIA host that runs (or will run) vLLM, find the likely bottleneck, and plan or rank tuning trials. Use when vLLM is slow, runs out of memory, preempts requests or stalls streams, when asked how many users or how much context a GPU box can serve, when choosing --tensor-parallel-size, --max-num-seqs, --max-num-batched-tokens or --gpu-memory-utilization, when checking PCIe links, GPU peer access or model storage on an inference server, or when comparing vLLM benchmark runs. Works locally or over SSH and never changes the server.
 ---
 
 # Calibrate vLLM
 
-Start with the user's workload and the target server. Keep production available. The bundled [calibrator](scripts/vllm_calibrate.py) needs Python 3.10+ and uses available Linux and NVIDIA utilities. Its report is advice. It does not launch models, send prompts, change locks, or set link speeds.
+One bundled Python program surveys the host and prints advice. It does not launch models, send prompts, install anything or change settings. Keep it that way: propose changes to a live server, and let the user make them.
 
-## Measure
+## Run it
 
-- Run `vllm-calibrate --ssh HOST` using the operator’s SSH alias, or invoke the bundled Python script with the same arguments if the launcher is unavailable. The SSH mode sends the same Python source over standard input. Nothing is installed on the server. For a local Linux machine, run the bundled script there without SSH.
-- Select the GPUs used by the inference engine. Prefer observed worker placement. On mixed rigs use `--gpus 0,1,4` only when those are the intended devices. Do not count display cards or infer tensor parallel compatibility solely from aggregate VRAM.
-- Point `--storage` at the actual model or offload file on the target. For a bounded RAM copy and direct SSD reads, add `--probe` during an idle interval. If the check defers, leave the workload running. Repeat the passive survey during representative traffic to see negotiated links and utilization. An idle link can downshift.
-- Use `--clients`, `--prompt-tokens`, and `--reply-tokens` for the deployment goal. Count independent histories and reserve the full output. Select `--profile fitq` only for the 1214 SM80 study. The general path is `--profile stock`. Supply `--model-gib` for total device-resident weights. For ordinary full-attention models use `--kv-capacity` with the measured token capacity of one replica, across all its ranks. Recheck after changing topology or batch size.
-- Use `--json` for machine-readable output. `--save` and `--html` each take a new local destination. Replay the JSON using `--snapshot` and a different client count or context without touching the target. Add `--compare` once per other saved window on the same host, profile, GPU order and storage path. The primary window controls recommendations. Compare readings from quiet and busy intervals, then use paired trials to attribute changes. A missing measurement is unknown. Distinguish observed traffic from bandwidth ceilings and short synthetic read tests.
+```sh
+python3 -IB "${CLAUDE_SKILL_DIR}/scripts/vllm_calibrate.py" --ssh HOST --clients 4 --prompt-tokens 8192 --reply-tokens 1024
+```
 
-## Engram residency
+If `${CLAUDE_SKILL_DIR}` was not already replaced with a real path, use the directory that holds this file. `vllm-calibrate` is the same program when the launcher is on `PATH`. Run `--help` for every option.
 
-For a RAM tradeoff, distinguish the verified lock from resident lookup pages and worker cache hits. Compare first-token latency, wall and decode throughput, pauses and worker disk reads. Separate first exposure and repeated prompts. A new KV salt can force prefill while the worker row cache stays warm. The [reference notes](references/fitq-v2.md) include measurements from 1 through 158 GiB. For minimum-RAM questions, report starting and ending residency, other container memory, existing swap and the launcher's available-memory threshold. Distinguish a smaller cache on a running server from a cold start on a smaller machine. The repository's separate live benchmark changes cache state and sends requests. Use it only for an explicitly authorized experiment on an idle matching deployment.
+- **Where:** `--ssh HOST` takes an SSH alias or `user@host` with key-based login. It streams the program over standard input, so the target only needs Python 3.10+ and `nvidia-smi`. Drop `--ssh` when already on the Linux target. macOS and Windows can only run the SSH and offline modes.
+- **If SSH fails:** report the error. Do not change the user's SSH configuration or accept a new host key for them.
 
-## Adaptive 12-hour study
+## Get the inputs
 
-Use the repository's [qualification protocol](https://github.com/PabloEckardt/vllm-calibrate/blob/main/benchmarks/qualification.md) for the four-agent 256K study. The standalone skill contains only the survey tool. The study defaults to an offline plan. Do not execute or schedule a live study until the operator requests it. During an authorized run use the measured RAM budget, a fixed reference, pressure checks and the recovery window. Label partial references. Report paired throughput and the smallest tested footprint meeting each threshold. Withhold decisions for incomplete runs or insufficient matched trials.
+Ask only for what you cannot find. Unknown values are fine to leave out, and the report says what is missing.
 
-## Interpret and validate
+| Option | Where it comes from |
+|---|---|
+| `--clients`, `--prompt-tokens`, `--reply-tokens` | The user's goal. Count independent conversations and the full reply length. |
+| `--kv-capacity` | `GPU KV cache size: N tokens` in the vLLM startup log, typed without commas. Use one replica's figure and do not multiply by GPU count. Full-attention models only. Read it again after changing GPUs or batch size. |
+| `--model-gib` | Total weight size held on the GPUs, excluding CPU or disk offload. |
+| `--gpus` | Tensor-rank order, such as `0,1`. Pass it when the report picks the wrong cards or says the inventory is mixed. |
+| `--port` | The server's port on the target's loopback address. Defaults to 8000. |
+| `--storage` | Absolute path of the model or offload file on the target. |
+| `--profile` | Off by default. See [Profiles](#profiles). |
 
-Read the [EPYC case study and trial protocol](references/fitq-v2.md) for replicated experiments or custom transport and scheduler work. Lead with blockers and the first experiment. Report the measured device order, active PCIe speeds, peer matrix, available host memory, disk load, proposed batch sizes and excluded trials. When the rig already serves E2, keep that profile as the control. Separate supported engine arguments, matching-fork experiments and host policy. Keep other processes' GPU reservations, memory margins, link stability mitigations and existing workload limits in place.
+## Work through a tuning request
 
-Measure on a test deployment before adopting anything. Match model revision, quantization, sampling, context, concurrency, prompts, prefix-cache state, power and devices. Compare warm generation, cold time to first token, and pauses on existing streams when a new prompt arrives. Report validation failures alongside gains. Reject configurations that fail correctness, run out of memory, preempt requests or produce hardware errors.
+1. **Survey while the server is idle, then again under normal traffic.** Save each with `--save NEW.json`. Idle GPUs lower their PCIe link speed, so only trust link readings taken under load.
+2. **Add `--probe` only in a quiet window.** It copies a little RAM and reads about 32 MiB from `--storage`. If it defers, leave the workload running and tell the user why. Do not work around the check.
+3. **Replay without touching the host.** `--snapshot SAVED.json` accepts new workload numbers. `--compare OTHER.json` adds another capture from the same host, GPU order and storage path.
+4. **Run trials on a test deployment** following the [trial protocol](references/trial-protocol.md). Read it before planning or judging any trial.
+5. **Rank the results** with `--trials RESULTS.csv`. The CSV format is in the protocol.
 
-Use `--trials` with a paired CSV to rank measured candidates offline. Present the ranking as a screening decision. Explain remaining uncertainty and how to restore the baseline. Never promise the EPYC deltas on new hardware.
+Use `--json` when you need to read values programmatically. `--save` and `--html` refuse to overwrite files.
+
+## Profiles
+
+A profile is a small JSON file with facts about one model or weight format: hardware limits, a KV cache formula, batch sizes to try and extra experiments. Without one, the report uses general vLLM advice, which is right for most models.
+
+- `--profile fitq` is bundled. Use it only when the server runs `deepseek-v4.1-flash-1214-fitq` or the user asks for it, and read the [FitQ case study](references/fitq-v2.md) first.
+- `--profile PATH.json` loads the user's own. It also works with `--snapshot`, so a new profile can be tried without touching the server.
+
+Suggest adding a profile when the model is quantized (FP8, INT8, INT4, AWQ, GPTQ, NVFP4, MXFP4, bitsandbytes or GGUF), when it has a sliding-window or hybrid KV cache, or when the user keeps repeating the same options. Follow [Adding a profile](references/adding-profiles.md), which lists each format's hardware limits and has a template. Offer first, then write the file in the user's project, not in this skill's directory.
+
+## Report back
+
+- Lead with the answer to the user's question, then any blocker, then the first experiment.
+- `BLOCK` must be resolved first. `WAIT` means conditions are unsuitable right now. `CHECK` is an assumption to verify. `TEST` is a candidate experiment.
+- A `?` is an unknown, never a zero. Without `--kv-capacity` the report cannot say whether a workload fits.
+- "Fits estimate" covers memory only. It says nothing about speed.
+- Separate what was measured from ceilings and estimates. Do not promise a speedup before a trial has shown it.
+- Surveys contain hostnames, file paths and model names. Tell the user before they share one.

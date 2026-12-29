@@ -1,0 +1,103 @@
+{
+  "name": "fitq",
+  "summary": "DeepSeek V4.1 Flash 1214 FitQ on a custom vLLM fork with three 80 GB SM80 GPUs. The fork is not included.",
+  "model_id": "deepseek-v4.1-flash-1214-fitq",
+  "port": 8121,
+  "prompt_tokens": 262144,
+  "reply_tokens": 8192,
+  "batch_tokens": [
+    512,
+    1024,
+    2048
+  ],
+  "requires": {
+    "gpus": 3,
+    "min_sm": 8.0,
+    "max_sm": 8.0,
+    "min_vram_gib": 77
+  },
+  "kv": {
+    "unit": "pages/rank",
+    "pool": 61440,
+    "max_clients": 4,
+    "max_sequence": 1048576,
+    "reserved": 64,
+    "per_client": 3,
+    "lookahead": 16,
+    "growing": [
+      [
+        64,
+        1
+      ],
+      [
+        128,
+        3
+      ],
+      [
+        256,
+        1
+      ],
+      [
+        512,
+        3
+      ]
+    ],
+    "sliding_groups": 43,
+    "sliding_block": 64,
+    "sliding_extra": 3
+  },
+  "host_tables": {
+    "label": "Engram rows",
+    "gib": 183.11,
+    "lend_gib": 25,
+    "reserve_gib": 16
+  },
+  "live": "fitq",
+  "notes": [
+    {
+      "title": "FitQ V1 capacity experiment",
+      "text": "Compare 2,048 and 1,024 prefill rows at a context that fits both. Only on the matching fork, qualify 128 MiB tiles, compact sparse indexing, cohort admission and a 3,840 MiB KV pool per rank. Profile peak memory before increasing utilization."
+    },
+    {
+      "title": "FitQ V2 kernel and scheduler experiments",
+      "text": "Qualify BF16 transport with fixed-order FP32 accumulation, using the GPU with the widest link as the hub candidate. Then test overlap on 2 × 512 rows. Measure verified widths 1–5 at 1–4 clients. Compare emitted tokens/ms, then 384 vs 512 mixed rows with zero extra gap. These require fork code, numerical checks and fresh timing tables."
+    }
+  ],
+  "results": {
+    "note": "Historical FitQ results from one server. Gains are specific to that study, and V2 needed custom engine code. Warm combined decode, two greedy 512-token runs. TTFT is the slowest cold first token.",
+    "columns": [
+      "Workload",
+      "Original t/s",
+      "V1 t/s",
+      "V2 t/s",
+      "Change",
+      "Cold TTFT original → V2"
+    ],
+    "rows": [
+      [
+        "1 × 4K",
+        "147.7",
+        "136.4",
+        "172.6",
+        "+16.9%",
+        "3.95 → 3.14 s"
+      ],
+      [
+        "4 × 4K",
+        "173.4",
+        "171.4",
+        "247.6",
+        "+42.8%",
+        "18.88 → 10.99 s"
+      ],
+      [
+        "4 × 32K",
+        "172.6",
+        "183.9",
+        "255.8",
+        "+48.2%",
+        "143.14 → 80.33 s"
+      ]
+    ]
+  }
+}

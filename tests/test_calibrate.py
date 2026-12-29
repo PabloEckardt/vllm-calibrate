@@ -2,7 +2,6 @@
 
 import argparse
 import contextlib
-import copy
 import io
 import json
 import os
@@ -41,24 +40,23 @@ def sample():
                 total_mib=24000 if i == 2 else 81000,
                 free_mib=800,
                 worker_count=int(rank is not None),
+                process_count=int(rank is not None),
                 util_pct=0,
                 ceiling_gb_s=vc.ceiling(gen, width),
                 aer_delta=0,
             )
         )
     return dict(
-        version=1,
+        version=vc.VERSION,
         host="simulation",
         utc="2026-01-01T00:00:00+00:00",
-        profile="fitq",
         cpu=dict(model="test CPU", cores=48, threads=96, load1=1.5, psi=0, numa_nodes=1),
         memory=dict(
             MemTotal=251,
             MemFree=5,
             MemAvailable=47,
-            Mlocked=158,
-            Cached=190,
-            lock_limit_mib=8,
+            Mlocked=0,
+            Cached=40,
             psi=0,
             io_psi=0,
             swap_used=2.5,
@@ -66,7 +64,7 @@ def sample():
         swap_mib=dict(pswpin=0, pswpout=0),
         gpus=cards,
         selected=[0, 1, 4],
-        selection="live FitQ worker ranks",
+        selection="live vLLM worker ranks",
         storage=dict(
             devices=[dict(name="nvme0n1", kind="NVMe", busy_pct=3, aer_delta=0)],
             path="/srv/example/model",
@@ -75,11 +73,31 @@ def sample():
             total_gib=1200,
             network=False,
             assumed=False,
-            file_cache_gib=175,
         ),
         interval_s=2,
+        models=[dict(id="generic", context=8192)],
+        port=8000,
+        peers=[dict(a=i, b=j, ab="NS", ba="NS", path="PHB") for i, j in ((0, 1), (0, 4), (1, 4))],
+        metrics=dict(num_requests_running=0, num_requests_waiting=0),
+        changes=dict(generation_tokens_total=0),
+        probe={},
+    )
+
+
+def peered():
+    doc = sample()
+    doc["peers"] = [dict(p, ab="OK", ba="OK") for p in doc["peers"]]
+    return doc
+
+
+def fitq():
+    """The bundled profile against its reference hardware."""
+    doc = sample()
+    doc["memory"].update(Mlocked=158, Cached=190)
+    doc.update(
+        profile="fitq",
+        profile_data=vc.load_profile("fitq"),
         models=[dict(id=vc.FITQ, context=1048576)],
-        port=8121,
         engine=dict(
             profile="e2",
             batch=1024,
@@ -93,17 +111,7 @@ def sample():
             adaptive=True,
             overlap=True,
         ),
-        peers=[dict(a=i, b=j, ab="NS", ba="NS", path="PHB") for i, j in ((0, 1), (0, 4), (1, 4))],
-        metrics=dict(num_requests_running=0, num_requests_waiting=0),
-        changes=dict(generation_tokens_total=0),
-        probe={},
     )
-
-
-def stock():
-    doc = sample()
-    doc.update(profile="stock", models=[dict(id="generic", context=8192)], engine={})
-    doc["peers"] = [dict(p, ab="OK", ba="OK") for p in doc["peers"]]
     return doc
 
 
@@ -126,13 +134,13 @@ class Hardware(unittest.TestCase):
         m = vc.matrix("   GPU0 GPU2 GPU4 CPU Affinity\nGPU0 X NS PHB 0-8\nGPU4 OK OK X 0-8\nLegend:\n")
         self.assertEqual((m[4, 0], m[0, 4]), ("OK", "PHB"))
         g = list(reversed(sample()["gpus"]))
-        self.assertEqual(vc.select(g, None, "fitq")[0], [0, 1, 4])
-        self.assertEqual(vc.select(g, [4, 1, 0], "fitq")[0], [4, 1, 0])
+        self.assertEqual(vc.select(g, None)[0], [0, 1, 4])
+        self.assertEqual(vc.select(g, [4, 1, 0])[0], [4, 1, 0])
         with self.assertRaises(ValueError):
-            vc.select(g, [3], "fitq")
+            vc.select(g, [3])
         for row in g:
             row["worker_count"] = 0
-        self.assertEqual(vc.select(g, None, "stock")[0], [])
+        self.assertEqual(vc.select(g, None)[0], [])
 
     def test_split_gpu_query_fallback(self):
         row = "0, GPU-x, My GPU, 00000000:19:00.0, 16160, 7912, [N/A]\n"
@@ -140,10 +148,62 @@ class Hardware(unittest.TestCase):
             patch.object(vc, "command", side_effect=["", row, ""]),
             patch.object(vc, "read", return_value=""),
         ):
-            gpu = vc.gpu_snapshot({})[0]
+            gpu = vc.gpu_snapshot()[0]
         self.assertEqual(gpu["bus"], "0000:19:00.0")
         self.assertIsNone(gpu["util_pct"])
         self.assertIsNone(gpu["gen"])
+
+    def test_worker_titles(self):
+        """Titles set by upstream vLLM, plus processes that never set one."""
+        cases = {
+            "VLLM::EngineCore": (True, None),
+            "VLLM::EngineCore_DP1": (True, None),
+            "VLLM::Worker": (True, None),
+            "VLLM::Worker_TP0": (True, 0),
+            "VLLM::Worker_TP12\0\0": (True, 12),
+            "VLLM::Worker_TP1_EP1": (True, 1),
+            "VLLM::Worker_PP0_TP1": (True, None),
+            "VLLM::Worker_DP0_TP1": (True, None),
+            "python3\0-m\0vllm": (False, None),
+            "": (False, None),
+        }
+        for title, expected in cases.items():
+            with (
+                self.subTest(title=title),
+                patch.object(vc, "command", return_value="GPU-x, 42"),
+                patch.object(vc, "read", return_value=title),
+            ):
+                self.assertEqual(vc.workers(), {"GPU-x": [(*expected, 42)]})
+
+    def test_selection_without_ranks(self):
+        g = [dict(index=i, name="A", total_mib=1, rank=None, worker_count=int(i == 2)) for i in range(4)]
+        self.assertEqual(vc.select(g, None), ([2], "vLLM process candidates"))
+        g[1].update(worker_count=1, rank=1)
+        g[2].update(rank=1)
+        self.assertEqual(vc.select(g, None)[0], [1, 2])
+        g[2].update(rank=0)
+        self.assertEqual(vc.select(g, None), ([2, 1], "live vLLM worker ranks"))
+
+    def test_probe_defers_when_metrics_are_unreadable(self):
+        disk = dict(network=False, devices=[])
+        ram = dict(MemAvailable=50, MemFree=20, psi=0, io_psi=0)
+        free = dict(worker_count=0, process_count=0, util_pct=0, total_mib=80000, free_mib=79000)
+        for change, deferred in (
+            ({}, False),
+            (dict(worker_count=1, process_count=1), True),
+            (dict(process_count=1), True),
+            (dict(free_mib=4000), True),
+        ):
+            for port in (0, 8000):
+                with (
+                    self.subTest(change=change, port=port),
+                    patch.object(vc, "metrics", return_value={}),
+                    patch.object(vc, "memory", return_value=ram),
+                    patch.object(vc, "pressure", return_value=0),
+                    patch.object(vc, "sample_memory", return_value=9),
+                ):
+                    out = vc.microprobe(port, {}, {}, [dict(free, **change)], disk, Path("/missing"))
+                    self.assertEqual("deferred" in out, deferred)
 
     def test_counters(self):
         text = (
@@ -153,7 +213,7 @@ class Hardware(unittest.TestCase):
         )
         with patch.object(vc, "local_get", return_value=text):
             self.assertEqual(
-                vc.metrics(8121),
+                vc.metrics(8000),
                 dict(num_requests_running=4, kv_cache_usage_perc=0.6, generation_tokens_total=2500),
             )
 
@@ -185,7 +245,7 @@ class Hardware(unittest.TestCase):
         )
 
         def probe(first, last):
-            return vc.microprobe(8121, first, last, data["gpus"], data["storage"], Path("/missing"), True)
+            return vc.microprobe(8000, first, last, data["gpus"], data["storage"], Path("/missing"), True)
 
         with (
             patch.object(vc, "metrics", return_value=counts),
@@ -238,7 +298,7 @@ class Hardware(unittest.TestCase):
             self.assertEqual(vc.disk_leaves("/example", 0, "btrfs"), {"nvme0n1", "nvme1n1"})
 
     def test_pci_is_not_driver_telemetry(self):
-        d = stock()
+        d = peered()
         d.update(
             gpus=[], selected=[], peers=[], pci_only=[dict(label="card", bus="0000:01:01.0", gen=3, width=4)]
         )
@@ -265,80 +325,19 @@ class Hardware(unittest.TestCase):
 
 
 class Planning(unittest.TestCase):
-    def test_reference_geometry(self):
-        for reply, expected in ((8192, 58928), (20992, 61428), (32768, 63728)):
-            self.assertEqual(vc.fitq_pages(262144 + reply, 4), expected)
-        self.assertEqual(vc.equal_context(61440, 4, 1024), 283136)
-        self.assertEqual(vc.equal_context(39063, 4, 2048), 140288)
-        self.assertEqual(vc.equal_context(61440, 1, 1024), 1048576)
-        self.assertIsNone(vc.fitq_pages(1048577, 1))
-        self.assertIsNone(vc.fitq_pages(2000, 5))
-
-    def test_shorter_step_eligible(self):
+    def test_blocked_peers_and_narrow_links(self):
         plan = vc.recommend(sample(), options())
-        self.assertEqual(plan["trial_order"], [1024, 512])
-        self.assertEqual(plan["trials"][2]["state"], "Over budget")
-        self.assertEqual(plan["trials"][2]["needed"], 64432)
-        self.assertEqual(plan["hold_target_gib"], 158)
+        self.assertEqual(plan["trial_order"], [1024, 512, 2048])
         body = str(plan["items"])
         self.assertIn("GPU 4 has the narrowest", body)
-        self.assertIn("GPU 1 as the hub", body)
-        self.assertIn("already runs", body)
+        self.assertIn("--pipeline-parallel-size", body)
 
-    def test_holder_grant_does_not_imply_locked_pages(self):
-        key = "abcde1234567"
-        session = dict(key=key, epyc_profile="e2")
-        receipt = dict(session=key, model=vc.FITQ, blocks=61440)
-        hold = dict(
-            pid=12,
-            session=key,
-            locked=20 * vc.G,
-            mapped_locked=20 * vc.G,
-            resident=20 * vc.G,
-            mode="holding",
-            at=1000,
-        )
-
-        def check():
-            with (
-                patch.object(vc, "document", side_effect=[receipt, hold]),
-                patch.object(vc, "read", side_effect=["fitq-v2-tables.service", "VmLck: 20971520 kB"]),
-                patch.object(vc.time, "time", return_value=1020),
-            ):
-                return vc.fitq_status(session, sample()["gpus"], Path("/example"), True)
-
-        self.assertEqual(check()["held_gib"], 20)
-        hold["at"] = 1
-        self.assertNotIn("held_gib", check())
-        hold.update(at=1000, locked=158 * vc.G)
-        self.assertNotIn("held_gib", check())
-        hold.update(session="old", locked=20 * vc.G)
-        self.assertNotIn("held_gib", check())
-        receipt["session"] = "old"
-        self.assertEqual(check(), {})
-
-    def test_host_budget_not_double_counted(self):
+    def test_mixed_devices_block_trials(self):
         d = sample()
-        d["memory"].update(MemAvailable=24, Mlocked=30, Cached=175)
-        self.assertEqual(vc.recommend(d, options())["hold_target_gib"], 38)
-        d["engine"].pop("held_gib")
-        self.assertEqual(vc.recommend(d, options())["hold_target_gib"], 8)
-        d["memory"].update(cgroup_headroom=15)
-        self.assertEqual(vc.recommend(d, options())["hold_target_gib"], 0)
-        d["memory"].update(MemAvailable=None)
-        self.assertIsNone(vc.recommend(d, options())["hold_target_gib"])
-
-    def test_hardware_mismatch_or_bad_client_count(self):
-        for change in ("rank", "sm", "client", "model"):
-            d = sample()
-            if change in ("rank", "sm"):
-                d["gpus"][0][change] = 9
-            if change == "model":
-                d["models"][0]["id"] = "other"
-            plan = vc.recommend(d, options(clients=5 if change == "client" else 4))
-            self.assertEqual(plan["status"], "Resolve blockers")
-            self.assertNotIn("trial_order", plan)
-            self.assertNotIn("FitQ V2 kernel", str(plan))
+        d["gpus"][0]["name"] = "other"
+        plan = vc.recommend(d, options())
+        self.assertEqual(plan["status"], "Resolve blockers")
+        self.assertNotIn("trial_order", plan)
 
     def test_active_pressure_and_faults(self):
         for key in ("running", "disk", "pressure", "swap", "output"):
@@ -357,14 +356,12 @@ class Planning(unittest.TestCase):
         d["gpus"][0]["aer_delta"] = 3
         self.assertEqual(vc.recommend(d, options())["status"], "Resolve blockers")
 
-    def test_stock_calibration_is_independent(self):
-        d = stock()
+    def test_workload_budget(self):
+        d = peered()
         a = vc.recommend(d, options(model_gib=16, kv_capacity=36000))
         self.assertEqual(a["trial_order"], [1024, 2048, 4096])
         self.assertIn("native collectives", str(a))
         self.assertIn("--tensor-parallel-size 1", str(a))
-        self.assertNotIn("FitQ", str(a))
-        self.assertNotIn("hold_target_gib", a)
         self.assertEqual(vc.recommend(d, options(kv_capacity=16384))["status"], "Resolve blockers")
         self.assertEqual(vc.recommend(d, options(prompt_tokens=8200))["status"], "Resolve blockers")
         self.assertEqual(vc.recommend(d, options(model_gib=250))["status"], "Resolve blockers")
@@ -372,6 +369,167 @@ class Planning(unittest.TestCase):
         a = vc.recommend(d, options())
         self.assertEqual(a["status"], "Resolve blockers")
         self.assertNotIn("trial_order", a)
+
+
+class Profiles(unittest.TestCase):
+    def test_bundled_profiles_are_valid(self):
+        self.assertEqual(vc.bundled_profiles(), ["fitq"])
+        for name in vc.bundled_profiles():
+            self.assertEqual(vc.load_profile(name)["name"], name)
+
+    def test_documented_template_loads(self):
+        guide = (ROOT / "skills/vllm-calibrate/references/adding-profiles.md").read_text()
+        profile = vc.check_profile(json.loads(guide.split("```json\n")[1].split("```")[0]))
+        d = dict(sample(), profile_data=profile, models=[dict(id=profile["model_id"], context=16384)])
+        plan = vc.recommend(d, options())
+        self.assertEqual((plan["prompt"], plan["status"]), (8192, "Resolve blockers"))
+        self.assertIn("needs min_sm 8.9", str(plan))
+        for g in d["gpus"]:
+            g["sm"] = 9.0
+        plan = vc.recommend(d, options())
+        self.assertEqual(plan["trial_order"], [1024, 2048, 4096])
+        self.assertIn("Confirm the FP8 kernel", str(plan))
+
+    def test_invalid_profiles_are_rejected(self):
+        good = vc.load_profile("fitq")
+        for change in (
+            dict(name="../x"),
+            dict(typo=1),
+            dict(port=70000),
+            dict(prompt_tokens=True),
+            dict(batch_tokens=[]),
+            dict(requires=dict(cuda=1)),
+            dict(kv=dict(good["kv"], pool=0)),
+            dict(kv=dict(good["kv"], pool="1;alert(1)")),
+            dict(kv=dict(good["kv"], growing=[[0, 1]])),
+            dict(notes=[dict(title="x")]),
+            dict(results=dict(note="", columns=["a"], rows=[["1", "2"]])),
+            dict(live="other"),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                vc.check_profile(dict(good, **change))
+
+    def test_snapshot_names_never_open_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planted = Path(tmp) / "planted.json"
+            planted.write_text(json.dumps(dict(name="planted")))
+            survey = Path(tmp) / "survey.json"
+            survey.write_text(json.dumps(dict(sample(), profile=str(planted))))
+            self.assertEqual(call("--snapshot", survey)[0], 2)
+            code, out, _ = call("--snapshot", survey, "--profile", planted, "--json")
+            self.assertEqual((code, json.loads(out)["profile"]), (0, "planted"))
+
+    def test_profile_survives_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "a.json", Path(tmp) / "b.json"
+            page = Path(tmp) / "a.html"
+            old = fitq()
+            old.pop("profile_data")
+            first.write_text(json.dumps(old))
+            code, out, _ = call("--snapshot", first, "--save", second, "--html", page)
+            self.assertEqual(code, 0)
+            self.assertIn("58,928 / 61,440 pages/rank", out)
+            self.assertIn("Historical FitQ results", out)
+            self.assertIn("calculate()", page.read_text())
+            self.assertEqual(call("--snapshot", second)[1], out)
+
+    def test_ssh_forwards_only_the_collector(self):
+        with patch.object(vc, "remote", return_value=sample()) as remote:
+            self.assertEqual(call("--ssh", "host")[0], 0)
+            self.assertIsNone(remote.call_args.args[0].live)
+            self.assertIsNone(remote.call_args.args[0].port)
+            self.assertEqual(call("--ssh", "host", "--profile", "fitq")[0], 0)
+            sent = remote.call_args.args[0]
+            self.assertEqual((sent.live, sent.port), ("fitq", 8121))
+        with patch.object(vc.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b"{}"
+            vc.remote(sent)
+            command = shlex.split(run.call_args.args[0][-1])
+            self.assertEqual(command[-2:], ["--live", "fitq"])
+            self.assertNotIn("--profile", command)
+
+    def test_reference_geometry(self):
+        kv = vc.load_profile("fitq")["kv"]
+        for reply, expected in ((8192, 58928), (20992, 61428), (32768, 63728)):
+            self.assertEqual(vc.kv_pages(kv, 262144 + reply, 4, 1024), expected)
+        self.assertEqual(vc.equal_context(kv, 61440, 4, 1024), 283136)
+        self.assertEqual(vc.equal_context(kv, 39063, 4, 2048), 140288)
+        self.assertEqual(vc.equal_context(kv, 61440, 1, 1024), 1048576)
+        self.assertIsNone(vc.kv_pages(kv, 1048577, 1, 1024))
+        self.assertIsNone(vc.kv_pages(kv, 2000, 5, 1024))
+
+    def test_fitq_plan(self):
+        plan = vc.recommend(fitq(), options())
+        self.assertEqual(plan["trial_order"], [1024, 512])
+        self.assertEqual(plan["trials"][2]["state"], "Over budget")
+        self.assertEqual(plan["trials"][2]["needed"], 64432)
+        self.assertEqual(plan["hold_target_gib"], 158)
+        self.assertIn("live configuration as the control", str(plan))
+        self.assertEqual(vc.recommend(fitq(), options(kv_capacity=39063))["status"], "Resolve blockers")
+
+    def test_host_budget_not_double_counted(self):
+        d = fitq()
+        d["memory"].update(MemAvailable=24, Mlocked=30, Cached=175)
+        self.assertEqual(vc.recommend(d, options())["hold_target_gib"], 38)
+        d["engine"].pop("held_gib")
+        self.assertEqual(vc.recommend(d, options())["hold_target_gib"], 8)
+        d["memory"].update(cgroup_headroom=15)
+        self.assertEqual(vc.recommend(d, options())["hold_target_gib"], 0)
+        d["memory"].update(MemAvailable=None)
+        self.assertIsNone(vc.recommend(d, options())["hold_target_gib"])
+
+    def test_hardware_mismatch_or_bad_client_count(self):
+        for change in ("rank", "sm", "client", "model"):
+            d = fitq()
+            if change in ("rank", "sm"):
+                d["gpus"][0][change] = 9
+            if change == "model":
+                d["models"][0]["id"] = "other"
+            plan = vc.recommend(d, options(clients=5 if change == "client" else 4))
+            self.assertEqual(plan["status"], "Resolve blockers")
+            self.assertNotIn("trial_order", plan)
+            self.assertNotIn("FitQ V2 kernel", str(plan))
+
+    def test_holder_grant_does_not_imply_locked_pages(self):
+        key = "abcde1234567"
+        session = dict(key=key, epyc_profile="e2", id="c0ffee")
+        receipt = dict(session=key, model=vc.FITQ, blocks=61440)
+        hold = dict(
+            pid=12,
+            session=key,
+            locked=20 * vc.G,
+            mapped_locked=20 * vc.G,
+            resident=20 * vc.G,
+            mode="holding",
+            at=1000,
+        )
+        gpus = [dict(g, _pid=7) for g in sample()["gpus"]]
+
+        def fake_read(path, limit=0):
+            files = {"/proc/12/cgroup": "fitq-v2-tables.service", "/proc/12/status": "VmLck: 20971520 kB"}
+            return "/docker-c0ffee.scope" if str(path) == "/proc/7/cgroup" else files.get(str(path), "")
+
+        def check():
+            with (
+                patch.object(vc, "document", side_effect=[receipt, hold]),
+                patch.object(vc, "read", side_effect=fake_read),
+                patch.object(vc.time, "time", return_value=1020),
+            ):
+                return vc.fitq_status(session, gpus, Path("/example"))
+
+        self.assertEqual(check()["held_gib"], 20)
+        hold["at"] = 1
+        self.assertNotIn("held_gib", check())
+        hold.update(at=1000, locked=158 * vc.G)
+        self.assertNotIn("held_gib", check())
+        hold.update(session="old", locked=20 * vc.G)
+        self.assertNotIn("held_gib", check())
+        session["id"] = "other"
+        self.assertEqual(check(), {})
+        session["id"] = "c0ffee"
+        receipt["session"] = "old"
+        self.assertEqual(check(), {})
 
 
 class Trials(unittest.TestCase):
@@ -476,7 +634,6 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(json.loads(out)["advice"]["clients"], 3)
             self.assertNotIn(d["host"], page.read_text())
             self.assertIn("&lt;script&gt;", page.read_text())
-            self.assertIn("calculate()", page.read_text())
             self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
             code, replayed, _ = call("--snapshot", archive, "--clients", "4", "--json")
             self.assertEqual(code, 0)
@@ -503,20 +660,29 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(combined["other_windows"][0][2], "2")
             self.assertEqual(combined["advice"], vc.recommend(sample(), options()))
             self.assertIn("Measured intervals", vc.report_html(combined))
-            for name, value in (("host", "other"), ("profile", "stock"), ("selected", [1, 0, 4])):
+            for name, value in (("host", "other"), ("version", 99), ("selected", [1, 0, 4])):
                 previous.write_text(json.dumps(dict(survey, **{name: value})))
                 self.assertEqual(call("--snapshot", current, "--compare", previous)[0], 2)
 
-    def test_stock_report(self):
-        data = stock()
+    def test_unknown_survey_version_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp) / "other.json"
+            other.write_text(json.dumps(dict(sample(), version=99)))
+            self.assertEqual(call("--snapshot", other)[0], 2)
+
+    def test_report(self):
+        data = peered()
         data["advice"] = vc.recommend(data, options())
-        self.assertNotIn("calculate()", vc.report_html(data))
+        self.assertTrue(vc.report_html(data).endswith("</main></html>"))
         self.assertIn("Measure KV pool", vc.report_text(data))
+        for text in (vc.report_text(data), vc.report_html(data)):
+            for word in ("FitQ", "Engram", "EPYC", "calculate()", "Reference results"):
+                self.assertNotIn(word, text)
 
     def test_invalid_inputs_fail_closed(self):
         with contextlib.redirect_stderr(io.StringIO()), patch.object(vc, "capture") as collect:
             for argv in (
-                ["--reserve-gib", "NaN"],
+                ["--model-gib", "NaN"],
                 ["--clients", "0"],
                 ["--gpus", "2,2"],
                 ["--storage", "relative"],
@@ -525,6 +691,7 @@ class CommandLine(unittest.TestCase):
                 ["--seconds", "0"],
                 ["--trials", "x", "--ssh", "host"],
                 ["--trials", "x", "--html", "report"],
+                ["--trials", "x", "--profile", "fitq"],
             ):
                 with self.assertRaises(SystemExit):
                     vc.main(argv)
@@ -532,10 +699,16 @@ class CommandLine(unittest.TestCase):
 
     def test_no_sensitive_worker_metadata(self):
         d = sample()
-        gpu = copy.deepcopy(d["gpus"])
-        for g in gpu:
-            g["_pid"] = 987654
-            g.update(bus="0000:00:00.0", aer=0)
+        with (
+            patch.object(
+                vc,
+                "command",
+                side_effect=["0, GPU-x, A100, 00000000:19:00.0, 81000, 800, 0\n", "GPU-x, 987654\n"],
+            ),
+            patch.object(vc, "read", return_value="VLLM::Worker_TP0"),
+        ):
+            gpu = vc.gpu_snapshot()
+        self.assertEqual((gpu[0]["rank"], gpu[0]["worker_count"]), (0, 1))
         with (
             patch.object(vc.sys, "platform", "linux"),
             patch.object(vc, "gpu_snapshot", return_value=gpu),
@@ -552,10 +725,9 @@ class CommandLine(unittest.TestCase):
             patch.object(vc.time, "sleep"),
             patch.object(vc, "microprobe") as probe,
         ):
-            args = vc.parser().parse_args(["--profile", "stock", "--port", "0", "--seconds", "1"])
+            args = vc.parser().parse_args(["--port", "0", "--seconds", "1"])
             result = vc.capture(args)
-            self.assertNotIn("_pid", json.dumps(result))
-            self.assertNotIn("987654", json.dumps(result["gpus"]))
+            self.assertNotIn("987654", json.dumps(result))
             probe.assert_not_called()
 
 

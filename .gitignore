@@ -3,6 +3,8 @@
 observations.jsonl
 *.html
 *.json
+!/.claude-plugin/*.json
+!/skills/*/profiles/*.json
 *.zip
 
 # Local development

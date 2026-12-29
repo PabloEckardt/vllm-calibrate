@@ -27,14 +27,7 @@ import time
 
 G = 1 << 30
 M = 1 << 20
-FITQ = "deepseek-v4.1-flash-1214-fitq"
-ROWS = 196613853184 / G
-# e2_generations.py, median warm 512-token decode envelope and max cold TTFT.
-HISTORY = [
-    ("1 × 4K", 147.669215, 136.396391, 172.591919, 3.9543, 3.9948, 3.1389),
-    ("4 × 4K", 173.417900, 171.437801, 247.630020, 18.8765, 19.3100, 10.9937),
-    ("4 × 32K", 172.588589, 183.941843, 255.761081, 143.1406, 164.8603, 80.3323),
-]
+VERSION = 1
 GEN_GT = {1: 2.5, 2: 5, 3: 8, 4: 16, 5: 32}
 NET_FS = {"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "ceph", "9p", "lustre"}
 METRICS = (
@@ -144,12 +137,6 @@ def memory():
     out["swap_used"] = mem["SwapTotal"] - mem["SwapFree"] if {"SwapTotal", "SwapFree"} <= mem.keys() else None
     out["psi"] = pressure("memory")
     out["io_psi"] = pressure("io")
-    out["lock_limit_mib"] = None
-    if sys.platform == "linux":
-        import resource
-
-        lim = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
-        out["lock_limit_mib"] = lim / M if lim >= 0 else None
     # Respect the smallest upstream cgroup limit, including a container's namespace root.
     root = Path("/sys/fs/cgroup")
     group = cgroup("self")
@@ -227,20 +214,34 @@ def matrix(text):
 
 
 def workers():
+    """GPU UUID -> compute processes as (is_vllm, tensor rank or None, pid).
+
+    vLLM titles a single-GPU server VLLM::EngineCore. Multi-GPU workers are VLLM::Worker_TP0, with extra
+    DP, PP or EP parts for other layouts. Titles need the optional setproctitle package, so processes
+    without one still count as unidentified GPU users.
+    """
     found = {}
     out = command("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits")
     for row in csv.reader(out.splitlines(), skipinitialspace=True):
         if len(row) != 2 or not row[1].isdigit():
             continue
-        pid = int(row[1])
-        name = read(f"/proc/{pid}/cmdline", 38)
-        rank = re.match(r"^VLLM::Worker_TP(\d+)\b", name)
-        if rank:
-            found.setdefault(row[0], []).append((int(rank[1]), pid))
+        title = read(f"/proc/{row[1]}/cmdline", 64)
+        # A TP rank alone identifies a device only when there are no DP or PP groups.
+        rank = re.match(r"VLLM::Worker_TP(\d+)(?:_EP\d+)?(?!\w)", title)
+        found.setdefault(row[0], []).append(
+            (title.startswith("VLLM::"), int(rank[1]) if rank else None, int(row[1]))
+        )
     return found
 
 
-def gpu_snapshot(session):
+def in_use(gpu):
+    """Another process may own this GPU, even if its title or PID is hidden from the collector."""
+    total, free = gpu.get("total_mib"), gpu.get("free_mib")
+    reserved = bool(total) and free is not None and free < 0.75 * total
+    return bool(gpu.get("worker_count") or gpu.get("process_count") or reserved)
+
+
+def gpu_snapshot():
     base = "index,uuid,name,pci.bus_id,memory.total,memory.free,utilization.gpu"
     extra = (
         "compute_cap,power.limit,temperature.gpu,pcie.link.gen.current,pcie.link.width.current,"
@@ -252,7 +253,6 @@ def gpu_snapshot(session):
         if out:
             break
     ranks, gpus = workers() if out else {}, []
-    container = session.get("id") or ""
     for row in csv.reader(out.splitlines(), skipinitialspace=True):
         if len(row) < 7 or not row[0].isdigit():
             continue
@@ -265,8 +265,7 @@ def gpu_snapshot(session):
         for k, val in zip(("gen", "width", "max_gen", "max_width"), ext[3:]):
             link[k] = number(val, int) or link[k]
         jobs = ranks.get(uid, [])
-        same = [(rank, pid) for rank, pid in jobs if container and container in read(f"/proc/{pid}/cgroup")]
-        rank, pid = same[0] if len(same) == 1 else (None, None)
+        vllm = [(rank, pid) for is_vllm, rank, pid in jobs if is_vllm]
         gpus.append(
             dict(
                 index=int(idx),
@@ -279,9 +278,10 @@ def gpu_snapshot(session):
                 power_limit_w=number(ext[1]),
                 temp_c=number(ext[2]),
                 **link,
-                rank=rank,
-                worker_count=len(jobs),
-                _pid=pid,
+                rank=vllm[0][0] if len(vllm) == 1 else None,
+                worker_count=len(vllm),
+                process_count=len(jobs),
+                _pid=vllm[0][1] if len(vllm) == 1 else None,
             )
         )
     return gpus
@@ -318,20 +318,16 @@ def connections(ids):
     ]
 
 
-def select(gpus, ids, profile):
+def select(gpus, ids):
     by_id = {g["index"]: g for g in gpus}
     if ids is not None:
         if len(ids) != len(set(ids)) or not set(ids) <= by_id.keys():
             raise ValueError("Invalid or missing GPU indices. Detected " + str(sorted(by_id)))
         return ids, "explicit order"
-    if profile == "fitq":
-        matched = sorted((g["rank"], g["index"]) for g in gpus if g["rank"] is not None)
-        if [rank for rank, i in matched] == [0, 1, 2]:
-            return [i for rank, i in matched], "live FitQ worker ranks"
-        a100s = [g["index"] for g in gpus if "A100" in g["name"] and (g["total_mib"] or 0) >= 79000]
-        if len(a100s) == 3:
-            return a100s, "three A100 candidates, verify rank order"
     active = [g for g in gpus if g["worker_count"]]
+    ranked = sorted((g["rank"], g["index"]) for g in active if g["rank"] is not None)
+    if ranked and len(ranked) == len(active) and [rank for rank, _ in ranked] == list(range(len(ranked))):
+        return [index for _, index in ranked], "live vLLM worker ranks"
     group = active or gpus
     if group and len({(g["name"], g["total_mib"]) for g in group}) == 1:
         return [g["index"] for g in group], "vLLM process candidates" if active else "homogeneous candidates"
@@ -471,7 +467,7 @@ def sample_ssd(path, idle):
         if opened.st_blocks * 512 < opened.st_size * 0.95:
             raise ValueError("Sparse or compressed file is unsuitable for this sample")
         start = time.monotonic()
-        rng = random.Random(1214)
+        rng = random.Random(0)
         with mmap.mmap(-1, M) as buf, memoryview(buf) as view:
 
             def one(offset, size):
@@ -538,7 +534,7 @@ def microprobe(port, first, last, gpus, disk, path, serving=False):
 
     def idle():
         now = metrics(port)
-        if port and (serving or first or last or now or any(x["worker_count"] for x in gpus)):
+        if port and (serving or first or last or now or any(in_use(g) for g in gpus)):
             if any(
                 not {
                     "num_requests_running",
@@ -571,7 +567,7 @@ def microprobe(port, first, last, gpus, disk, path, serving=False):
     if (
         any((g["util_pct"] or 0) > 15 for g in gpus)
         or not idle()
-        or (not port and any(g["worker_count"] for g in gpus))
+        or (not port and any(in_use(g) for g in gpus))
     ):
         return {
             "deferred": "Inference, GPU activity, unconfirmed idle state or host pressure. Retry when quiet."
@@ -589,10 +585,13 @@ def microprobe(port, first, last, gpus, disk, path, serving=False):
     return result
 
 
-def fitq_status(session, gpus, home, matched):
+# Optional collector for the FitQ deployment. It runs only when a profile sets "live": "fitq".
+FITQ = "deepseek-v4.1-flash-1214-fitq"
+FITQ_ROWS = 196613853184
+
+
+def fitq_status(session, gpus, home):
     """Use allowlisted scalar facts only. Never import or execute server code."""
-    if not matched:
-        return {}
     root = home / "ds41-v2"
     key = session.get("key", "")
     if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{12}", key):
@@ -602,6 +601,7 @@ def fitq_status(session, gpus, home, matched):
         receipt.get("session") == key
         and receipt.get("model") == FITQ
         and sorted(g["rank"] for g in gpus if g["rank"] is not None) == [0, 1, 2]
+        and in_container(session.get("id"), gpus)
     )
     if not live:
         return {}
@@ -642,7 +642,7 @@ def fitq_status(session, gpus, home, matched):
         if (
             vm
             and int(vm[1]) * 1024 == n
-            and n <= ROWS * G
+            and n <= FITQ_ROWS
             and (
                 n == 0
                 or (
@@ -666,28 +666,39 @@ def fitq_status(session, gpus, home, matched):
     return data
 
 
-def default_store(home, profile):
-    if profile == "fitq":
-        folder = home / "ds41-a100/ssd-1214/engram"
-        rows = folder / "model-00047-of-00048.safetensors"
-        if rows.is_file():
-            return rows
-    return home
+def in_container(container, gpus):
+    pids = [g["_pid"] for g in gpus if g.get("_pid") and g["rank"] is not None]
+    return bool(container and pids) and all(container in read(f"/proc/{pid}/cgroup") for pid in pids)
+
+
+def fitq_store(home):
+    rows = home / "ds41-a100/ssd-1214/engram/model-00047-of-00048.safetensors"
+    return rows if rows.is_file() else home
+
+
+def fitq_cache(store):
+    """Page-cache residency of the two table shards, in GiB."""
+    files = [store, store.with_name("model-00048-of-00048.safetensors")]
+    if not store.name.startswith("model-00047-") or not all(p.is_file() for p in files):
+        return None
+    options = ("--raw", "--bytes", "--noheadings", "--output", "RES", "--")
+    sums = command("fincore", *options, *map(str, files), timeout=12).split()
+    return sum(map(int, sums)) / G if len(sums) == 2 and all(n.isdigit() for n in sums) else None
 
 
 def capture(opts):
     if sys.platform != "linux":
         raise ValueError("Run on Linux, use --ssh HOST, or replay a saved report with --snapshot")
     home = Path.home()
-    sess = document(home / "ds41-a100/run/session.json") if opts.profile != "stock" else {}
-    port = opts.port if opts.port is not None else (8121 if sess or opts.profile == "fitq" else 8000)
+    live = opts.live == "fitq"
+    session = document(home / "ds41-a100/run/session.json") if live else {}
+    port = opts.port if opts.port is not None else 8000
     models = service(port)
-    matched = any(x["id"] == FITQ for x in models)
-    profile = ("fitq" if matched else "stock") if opts.profile == "auto" else opts.profile
-    gpus = gpu_snapshot(sess)
+    gpus = gpu_snapshot()
     pci_only = pci_inventory() if not gpus else []
-    ids, source = select(gpus, opts.gpus, profile)
-    store = Path(opts.storage).expanduser().absolute() if opts.storage else default_store(home, profile)
+    ids, source = select(gpus, opts.gpus)
+    fallback = fitq_store(home) if live else home
+    store = Path(opts.storage).expanduser().absolute() if opts.storage else fallback
     if not store.exists():
         raise ValueError(f"Missing storage path on the Linux target: {store}")
     disk = disks(store)
@@ -719,27 +730,8 @@ def capture(opts):
         current = pcie(path)["aer"]
         if current is not None and leaf["aer"] is not None and current >= leaf["aer"]:
             leaf["aer_delta"] = current - leaf["aer"]
-    if (
-        profile == "fitq"
-        and not disk["assumed"]
-        and store.is_file()
-        and store.name.startswith("model-00047-")
-    ):
-        files = [store, store.with_name("model-00048-of-00048.safetensors")]
-        if all(p.is_file() for p in files):
-            sums = command(
-                "fincore",
-                "--raw",
-                "--bytes",
-                "--noheadings",
-                "--output",
-                "RES",
-                "--",
-                *map(str, files),
-                timeout=12,
-            ).split()
-            if len(sums) == 2 and all(n.isdigit() for n in sums):
-                disk["file_cache_gib"] = sum(map(int, sums)) / G
+    if live and store.is_file():
+        disk["file_cache_gib"] = fitq_cache(store)
     measured = {}
     if opts.probe:
         if pci_only:
@@ -748,14 +740,14 @@ def capture(opts):
             measured["deferred"] = "Swap activity during the passive interval"
         else:
             measured = microprobe(port, first, last, gpus, disk, store, bool(models))
-    eng = fitq_status(sess, gpus, home, profile == "fitq" and matched)
+    matched = any(x["id"] == FITQ for x in models)
+    engine = fitq_status(session, gpus, home) if live and matched else {}
     for g in gpus:
         g.pop("_pid", None)
     return dict(
-        version=1,
+        version=VERSION,
         host=socket.gethostname(),
         utc=dt.datetime.now(dt.timezone.utc).isoformat(),
-        profile=profile,
         cpu=cpu(),
         memory=memory(),
         swap_mib=swap,
@@ -767,7 +759,7 @@ def capture(opts):
         interval_s=interval,
         models=models,
         port=port,
-        engine=eng,
+        engine=engine,
         peers=heads,
         probe=measured,
         metrics=last,
@@ -777,23 +769,149 @@ def capture(opts):
     )
 
 
-def fitq_pages(length, clients, batch=1024):
-    """1214 TP3 only. Eight growing groups plus sliding/circular pages and lookahead."""
-    if length > 1048576 or not 1 <= clients <= 4 or length < 1:
-        return None
-    end = min(1048576, length + 16)
-    growing = sum(n * ((end + w - 1) // w) for w, n in ((64, 1), (128, 3), (256, 1), (512, 3)))
-    fixed = 3 + 43 * (3 + math.ceil(2 * batch / 64))
-    return 64 + clients * (fixed + growing)
+PROFILE_FIELDS = {
+    "name": str,
+    "summary": str,
+    "model_id": str,
+    "port": int,
+    "prompt_tokens": int,
+    "reply_tokens": int,
+    "batch_tokens": list,
+    "requires": dict,
+    "kv": dict,
+    "host_tables": dict,
+    "notes": list,
+    "results": dict,
+    "live": str,
+}
+REQUIRES = {"gpus", "min_sm", "max_sm", "min_vram_gib"}
+KV_INTS = (
+    "pool max_clients max_sequence reserved per_client lookahead sliding_groups sliding_block sliding_extra"
+).split()
 
 
-def equal_context(blocks, clients, batch):
-    if not 1 <= clients <= 4 or not blocks:
+def profile_dir():
+    # The remote copy runs from standard input, has no file and never loads a profile.
+    return Path(__file__).resolve().parent.parent / "profiles" if "__file__" in globals() else None
+
+
+def bundled_profiles():
+    folder = profile_dir()
+    return sorted(p.stem for p in folder.glob("*.json")) if folder else []
+
+
+def check_profile(p):
+    """Validate before use. Profiles hold data only and can come from anywhere."""
+
+    def need(ok, message):
+        if not ok:
+            raise ValueError("Invalid profile. " + message)
+
+    def whole(x, low=0):
+        return type(x) is int and low <= x <= 10**12
+
+    need(isinstance(p, dict) and p, "Expected a JSON object")
+    unknown = sorted(set(p) - set(PROFILE_FIELDS))
+    need(not unknown, "Unknown fields: " + ", ".join(unknown))
+    for key, value in p.items():
+        need(type(value) is PROFILE_FIELDS[key], f"{key} must be a {PROFILE_FIELDS[key].__name__}")
+    need(
+        re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", p.get("name", "")),
+        "name needs lowercase letters or digits",
+    )
+    need(p.get("live", "fitq") == "fitq", "live supports only the built-in fitq collector")
+    need(p.get("port", 0) in range(65536), "port is out of range")
+    for key in ("prompt_tokens", "reply_tokens"):
+        need(whole(p.get(key, 1), 1), f"{key} must be a positive integer")
+    sizes = p.get("batch_tokens", [1])
+    need(sizes and all(whole(n, 1) for n in sizes), "batch_tokens must list positive integers")
+    limits = p.get("requires", {})
+    need(set(limits) <= REQUIRES, "requires accepts " + ", ".join(sorted(REQUIRES)))
+    need(all(type(x) in (int, float) and 0 < x < 10**6 for x in limits.values()), "requires needs numbers")
+    kv = p.get("kv")
+    if kv is not None:
+        need(set(kv) == {"unit", "growing", *KV_INTS}, "kv needs unit, growing, " + ", ".join(KV_INTS))
+        need(isinstance(kv["unit"], str), "kv unit must be text")
+        need(all(whole(kv[k]) for k in KV_INTS), "kv values must be whole numbers")
+        need(
+            all(kv[k] for k in ("pool", "max_clients", "max_sequence", "sliding_block")),
+            "kv limits must be positive",
+        )
+        need(
+            isinstance(kv["growing"], list)
+            and all(
+                isinstance(g, list) and len(g) == 2 and all(whole(x, 1) for x in g) for g in kv["growing"]
+            ),
+            "kv growing must list [tokens per block, group count] pairs",
+        )
+    tables = p.get("host_tables")
+    if tables is not None:
+        need(set(tables) == {"label", "gib", "lend_gib", "reserve_gib"}, "host_tables fields are incomplete")
+        need(isinstance(tables["label"], str), "host_tables label must be text")
+        need(
+            all(number(tables[k]) is not None for k in ("gib", "lend_gib", "reserve_gib")),
+            "host_tables sizes",
+        )
+    for item in p.get("notes", []):
+        need(
+            isinstance(item, dict)
+            and set(item) == {"title", "text"}
+            and all(isinstance(x, str) for x in item.values()),
+            "notes need a title and text",
+        )
+    results = p.get("results")
+    if results is not None:
+        need(set(results) == {"note", "columns", "rows"}, "results need note, columns and rows")
+        need(
+            all(isinstance(results[k], list) for k in ("columns", "rows")),
+            "results columns and rows must be lists",
+        )
+        width = len(results["columns"])
+        rows = [results["columns"], *results["rows"]]
+        need(
+            width
+            and all(
+                isinstance(r, list) and len(r) == width and all(isinstance(x, str) for x in r) for r in rows
+            ),
+            "results rows must match the columns and hold text",
+        )
+    return p
+
+
+def load_profile(value, saved=False):
+    """A bundled name, or a path to a JSON file. Names inside saved surveys never resolve to paths."""
+    names = bundled_profiles()
+    if value in names:
+        path = profile_dir() / (value + ".json")
+    elif saved or not (value.endswith(".json") or "/" in value):
+        raise ValueError(
+            f"Unknown profile {value}. Bundled: {', '.join(names)}. Or pass a path to a JSON file."
+        )
+    else:
+        path = Path(value).expanduser()
+    try:
+        return check_profile(json.loads(path.read_text(encoding="utf8")))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot use profile {path}. {exc}") from exc
+
+
+def kv_pages(kv, length, clients, batch):
+    """Blocks for hybrid caches: groups that grow with context plus fixed sliding windows."""
+    if not 1 <= length <= kv["max_sequence"] or not 1 <= clients <= kv["max_clients"]:
         return None
-    low, high = 0, 1048576 // 512
+    end = min(kv["max_sequence"], length + kv["lookahead"])
+    growing = sum(count * math.ceil(end / block) for block, count in kv["growing"])
+    sliding = kv["sliding_groups"] * (kv["sliding_extra"] + math.ceil(2 * batch / kv["sliding_block"]))
+    return kv["reserved"] + clients * (kv["per_client"] + sliding + growing)
+
+
+def equal_context(kv, pool, clients, batch):
+    if not 1 <= clients <= kv["max_clients"]:
+        return None
+    low, high = 0, kv["max_sequence"] // 512
     while low < high:
         mid = (low + high + 1) // 2
-        if fitq_pages(mid * 512, clients, batch) <= blocks:
+        if kv_pages(kv, mid * 512, clients, batch) <= pool:
             low = mid
         else:
             high = mid - 1
@@ -808,13 +926,11 @@ def link(g):
     return f"Gen{g.get('gen') or '?'} ×{g.get('width') or '?'}"
 
 
-def batch_candidates(fitq, sizes, clients, span, pool, capacity, allowed, context, slots):
+def batch_candidates(sizes, clients, span, capacity, allowed, context, kv=None, slots=None):
     """One-budget-at-a-time trials. The launch profiler must reconfirm the pool for each budget."""
     trials = []
     for size in sizes:
-        pages = fitq_pages(span, clients, size) if fitq else None
-        needed = pages if fitq else clients * span
-        bound = pool if fitq else capacity
+        needed = kv_pages(kv, span, clients, size) if kv else clients * span
         if not allowed:
             state = "Check device and model match"
         elif context and span > context:
@@ -822,23 +938,27 @@ def batch_candidates(fitq, sizes, clients, span, pool, capacity, allowed, contex
         elif slots and clients > slots:
             state = "Exceeds client limit"
         elif needed is None:
-            state = "Outside tested geometry"
-        elif bound is None:
+            state = "Outside profile limits"
+        elif capacity is None:
             state = "Measure KV pool"
-        elif needed > bound:
+        elif needed > capacity:
             state = "Over budget"
         else:
             state = "Fits estimate"
-        limit = equal_context(pool, clients, size) if fitq else (capacity // clients if capacity else None)
-        trials.append(dict(batch=size, needed=needed, pool=bound, limit=limit, state=state))
+        if kv:
+            limit = equal_context(kv, capacity, clients, size)
+        else:
+            limit = capacity // clients if capacity else None
+        trials.append(dict(batch=size, needed=needed, pool=capacity, limit=limit, state=state))
     return trials
 
 
 def recommend(d, opts):
-    fitq = d["profile"] == "fitq"
+    profile, engine = d.get("profile_data") or {}, d.get("engine") or {}
+    kv = profile.get("kv")
     clients = opts.clients
-    prompt = opts.prompt_tokens or (262144 if fitq else 4096)
-    reply = opts.reply_tokens or (8192 if fitq else 512)
+    prompt = opts.prompt_tokens or profile.get("prompt_tokens", 4096)
+    reply = opts.reply_tokens or profile.get("reply_tokens", 512)
     span = prompt + reply
     items = []
 
@@ -847,7 +967,7 @@ def recommend(d, opts):
 
     gpu = {g["index"]: g for g in d["gpus"]}
     ranks = [gpu[i] for i in d["selected"]]
-    engine, mem, disk = d["engine"], d["memory"], d["storage"]
+    mem, disk = d["memory"], d["storage"]
     data = dict(clients=clients, prompt=prompt, reply=reply, sequence=span, items=items)
     known = ranks and all(g["total_mib"] for g in ranks)
     smallest = min(g["total_mib"] / 1024 for g in ranks) if known else None
@@ -883,25 +1003,32 @@ def recommend(d, opts):
                 f"The least free rank has {fmt(free)} GiB available now. "
                 "Keep the running workload intact. Use free test devices for any new model load.",
             )
-    if fitq and (
-        len(ranks) != 3
-        or not homogeneous
-        or (smallest or 0) < 77
-        or not all(g.get("sm") == 8.0 for g in ranks)
+    needs = profile.get("requires", {})
+    sms = [g.get("sm") for g in ranks]
+    if ranks and (
+        len(ranks) != needs.get("gpus", len(ranks))
+        or (smallest or 0) < needs.get("min_vram_gib", 0)
+        or any(sm is None or sm < needs["min_sm"] for sm in sms if "min_sm" in needs)
+        or any(sm is None or sm > needs["max_sm"] for sm in sms if "max_sm" in needs)
     ):
+        allowed = False
+        wanted = ", ".join(f"{k} {v}" for k, v in needs.items())
+        note(
+            "BLOCK",
+            "Hardware does not match the profile",
+            f"Profile {profile['name']} needs {wanted}. Choose the intended GPUs with --gpus, or drop --profile.",
+        )
+    expected = profile.get("model_id")
+    if expected and d["models"] and not any(x["id"] == expected for x in d["models"]):
         allowed = False
         note(
             "BLOCK",
-            "EPYC kernels need a matching rig",
-            "The reference requires three compatible SM80 cards in the 80 GB class. "
-            "Re-profile with --profile stock or choose the intended GPUs. Do not load EPYC transport tables.",
+            "Live model differs",
+            f"The endpoint does not serve {expected}, which this profile describes.",
         )
-    if fitq and d["models"] and not any(x["id"] == FITQ for x in d["models"]):
+    if engine and [g.get("rank") for g in ranks] != list(range(len(ranks))):
         allowed = False
-        note("BLOCK", "Live model differs", "The FitQ geometry is hypothetical for this endpoint.")
-    if engine and [g.get("rank") for g in ranks] != [0, 1, 2]:
-        allowed = False
-        note("BLOCK", "Worker order differs", "Recheck GPU order against the three observed FitQ workers.")
+        note("BLOCK", "Worker order differs", "Recheck --gpus against the ranks of the running workers.")
     if opts.model_gib and smallest:
         room = smallest * 0.90 - opts.model_gib / len(ranks)
         data["illustrative_room_gib"] = room
@@ -919,7 +1046,7 @@ def recommend(d, opts):
                 "The weights alone fill or exceed the selected VRAM. Review the device-resident size, "
                 "sharding or quantization before a trial.",
             )
-    models = [m for m in d["models"] if not fitq or m["id"] == FITQ]
+    models = [m for m in d["models"] if not expected or m["id"] == expected]
     context = models[0].get("context") if len(models) == 1 else None
     if context and context < span:
         note(
@@ -944,7 +1071,7 @@ def recommend(d, opts):
         note(
             "WAIT",
             "Check memory pressure",
-            "Defer load tests and lock growth. Recheck available memory, "
+            "Defer load tests. Recheck available memory, "
             "swap traffic and cgroup limits after other jobs settle.",
         )
     if (d["cpu"].get("psi") or 0) >= 10:
@@ -965,7 +1092,7 @@ def recommend(d, opts):
         note(
             "CHECK",
             "Test local SSD placement",
-            "Compare cold starts and buffered lookups on local NVMe. "
+            "Compare cold starts and any offload reads on local NVMe. "
             "Separate load time from generation. Keep the original source available.",
         )
     if disk["total_gib"] and disk["free_gib"] / disk["total_gib"] < 0.10:
@@ -1008,7 +1135,7 @@ def recommend(d, opts):
                 "CHECK",
                 "Slow tail reads",
                 "The direct 4 KiB p95 exceeded 2 ms. Compare idle and loaded trials on this path and correlate "
-                "with page faults and stream gaps. A table-cache miss may still hit the OS cache.",
+                "with page faults and stream gaps.",
             )
         observed = direct.get("device_window", [])
         if direct.get("process_read_mib", 32) < 32:
@@ -1036,29 +1163,28 @@ def recommend(d, opts):
             "Reduce active sequences or the prompt budget first. "
             "Repeat the KV admission test and reject a candidate that still preempts.",
         )
-    if fitq and allowed:
+    tables = profile.get("host_tables")
+    if tables and allowed:
         available, held = mem["MemAvailable"], engine.get("held_gib")
-        # Only add back the verified portion excluded from available RAM.
-        target = max(0, math.floor(ROWS - opts.lend_gib))
+        reserve, lend = tables["reserve_gib"], tables["lend_gib"]
+        target = None
         if available is not None:
-            target = min(
-                target, max(0, math.floor(available + min(held or 0, mem["Mlocked"] or 0) - opts.reserve_gib))
-            )
-        else:
-            target = None
-        if target is not None and "cgroup_headroom" in mem:
-            target = min(target, max(0, math.floor(mem["cgroup_headroom"] - opts.reserve_gib)))
+            # Only add back the verified portion excluded from available RAM.
+            spare = available + min(held or 0, mem["Mlocked"] or 0) - reserve
+            room = [tables["gib"] - lend, spare]
+            if "cgroup_headroom" in mem:
+                room.append(mem["cgroup_headroom"] - reserve)
+            target = max(0, math.floor(min(room)))
         data["hold_target_gib"] = target
         current = f"{fmt(held)} GiB held" if held is not None else "holder unverified"
         note(
             "CHECK" if target is None or held != target else "KEEP",
-            "Budget buffered Engram rows",
-            f"{current}. Planning ceiling {fmt(target, 0)} GiB of {ROWS:.2f}, leaving at least "
-            f"{fmt(opts.lend_gib)} GiB reclaimable and budgeting a {fmt(opts.reserve_gib)} GiB host margin. "
-            "Recheck after model load. Respect pressure cuts and compare row-cache hits and tail read latency. "
+            "Budget host RAM for " + tables["label"],
+            f"{current}. Planning ceiling {fmt(target, 0)} GiB of {tables['gib']:.2f}, leaving at least "
+            f"{fmt(lend)} GiB reclaimable and a {fmt(reserve)} GiB host margin. Recheck after model load. "
             "Never add cached bytes to available RAM.",
         )
-        if available is not None and available < opts.reserve_gib:
+        if available is not None and available < reserve:
             note(
                 "WAIT",
                 "Preserve host margin",
@@ -1087,22 +1213,18 @@ def recommend(d, opts):
             note(
                 "TEST",
                 "Benchmark native collectives first",
-                "Peer reads are available. Compare native NCCL with the build's supported alternatives. "
-                "Re-measure before using a host-staged route.",
+                "Peer reads are available. Keep NCCL's defaults as the control before trying other transport settings.",
             )
         elif blocked:
-            issue = "Peer reads unavailable in at least one direction. "
+            issue = "Peer reads are unavailable in at least one direction, so traffic is staged through the host. "
             if asymmetric:
-                strong, weak = ranks[rates.index(max(rates))], ranks[rates.index(min(rates))]
-                issue += (
-                    f"GPU {weak['index']} has the narrowest sampled link. "
-                    f"Test GPU {strong['index']} as the hub candidate under load. "
-                )
+                weak = ranks[rates.index(min(rates))]
+                issue += f"GPU {weak['index']} has the narrowest sampled link. Confirm it under load. "
             note(
                 "TEST",
-                "Measure host-mediated reductions",
-                issue + "Time slowest-rank reductions at small decode and large prefill sizes against NCCL. "
-                "Check NUMA affinity. Do not force peer access or change link speeds.",
+                "Measure the cost of splitting the model",
+                issue + "Compare tensor parallelism with fewer GPUs or --pipeline-parallel-size where the "
+                "model fits. Check NUMA affinity. Do not force peer access or change link speeds.",
             )
         else:
             note(
@@ -1111,7 +1233,7 @@ def recommend(d, opts):
                 "Peer matrix incomplete. Check topology and run an idle "
                 "collective trial before selecting a transport.",
             )
-        if not fitq and opts.model_gib and opts.model_gib < 0.75 * smallest:
+        if opts.model_gib and opts.model_gib < 0.75 * smallest:
             note(
                 "TEST",
                 "Compare single-GPU serving",
@@ -1120,27 +1242,31 @@ def recommend(d, opts):
             )
 
     batch = engine.get("batch") or 1024
-    pool = engine.get("blocks") or 61440
-    slots = min(engine.get("clients") or 4, 4) if fitq else None
-    sizes = [512, 1024, 2048] if fitq or blocked or (smallest and smallest < 24) else [1024, 2048, 4096]
-    grid = batch_candidates(fitq, sizes, clients, span, pool, opts.kv_capacity, allowed, context, slots)
+    default_sizes = [512, 1024, 2048] if blocked or (smallest and smallest < 24) else [1024, 2048, 4096]
+    sizes = profile.get("batch_tokens", default_sizes)
+    pool, slots = opts.kv_capacity, None
+    if kv:
+        pool = pool or engine.get("blocks") or kv["pool"]
+        slots = min(engine.get("clients") or kv["max_clients"], kv["max_clients"])
+    grid = batch_candidates(sizes, clients, span, pool, allowed, context, kv, slots)
     data.update(batch_grid=sizes, trials=grid)
-    if fitq:
-        needed = fitq_pages(span, clients, batch)
-        limit = equal_context(pool, clients, batch)
-        projection = not (engine.get("blocks") and engine.get("batch") and allowed)
+    if kv:
+        needed = kv_pages(kv, span, clients, batch)
+        limit = equal_context(kv, pool, clients, batch)
+        projection = not (allowed and (opts.kv_capacity or (engine.get("blocks") and engine.get("batch"))))
         data.update(required_blocks=needed, pool=pool, client_limit=limit, projection=projection)
-        label = "Reference geometry only" if projection else "Recorded launch"
         fits = needed is not None and needed <= pool and clients <= slots and (not context or span <= context)
         note(
             "KEEP" if fits and not projection else "CHECK" if fits else "BLOCK",
             "Check hybrid KV admission",
-            f"{label}. {fmt(needed, 0)} / {pool:,} pages with output reserved. "
+            f"{'Reference geometry only' if projection else 'Measured pool'}. "
+            f"{fmt(needed, 0)} / {pool:,} {kv['unit']} with output reserved. "
             f"Equal 512-aligned window {fmt(limit, 0)} tokens/client. "
             + (
                 "Verify independent cold histories and no preemptions."
                 if fits
-                else "Reduce clients or total tokens. The 1214 plan supports up to four clients and 1,048,576 positions."
+                else f"Reduce clients or tokens. The profile covers up to {kv['max_clients']} clients "
+                f"and {kv['max_sequence']:,} positions."
             ),
         )
     elif allowed:
@@ -1163,7 +1289,7 @@ def recommend(d, opts):
         )
     viable = [row["batch"] for row in grid if row["state"] in ("Measure KV pool", "Fits estimate")]
     if viable:
-        base = batch if batch in viable else min(viable, key=lambda n: abs(n - 1024))
+        base = min(viable, key=lambda n: abs(n - batch))
         choices = [base] + [n for n in viable if n != base]
         data["trial_order"] = choices
         note(
@@ -1174,43 +1300,28 @@ def recommend(d, opts):
             f"--max-num-batched-tokens {' → '.join(map(str, choices))}. "
             "Hold context and utilization fixed. Favor smaller steps for stream latency.",
         )
-        if fitq:
-            if engine.get("profile") == "e2":
-                note(
-                    "KEEP",
-                    "Use the live E2 configuration as a control",
-                    "This host already runs a V2 profile. Preserve the current production setup. "
-                    "Run comparisons on an isolated copy and change a single feature per trial.",
-                )
+        note(
+            "TEST",
+            "Profile the memory fraction",
+            "Record the current --gpu-memory-utilization and allocated KV tokens. On an empty test GPU "
+            "start from the installed default. Increase in small steps only after measuring graph-capture "
+            "and worst-case prefill peaks with a safety margin. Recheck the smallest rank after every step.",
+        )
+        note(
+            "TEST",
+            "Hold model semantics fixed",
+            "Compare prefix caching only on reused histories. "
+            "Measure draft acceptance and verification cost before choosing a speculative method. "
+            "Use the installed engine's own KV profiler for independent requests.",
+        )
+        if engine:
             note(
-                "TEST",
-                "FitQ V1 capacity experiment",
-                "Compare 2,048 and 1,024 prefill rows at a context that fits both. Only on the matching fork, "
-                "qualify 128 MiB tiles, compact sparse indexing, cohort admission and a 3,840 MiB KV pool "
-                "per rank. Profile peak memory before increasing utilization.",
+                "KEEP",
+                "Use the live configuration as the control",
+                "Preserve the running setup. Compare on an isolated copy and change a single feature per trial.",
             )
-            note(
-                "TEST",
-                "FitQ V2 kernel and scheduler experiments",
-                "Qualify BF16 transport with fixed-order FP32 accumulation, then test overlap on 2 × 512 rows. "
-                "Measure verified widths 1–5 at 1–4 clients. Compare emitted tokens/ms, then 384 vs 512 mixed "
-                "rows with zero extra gap. These require fork code, numerical checks and fresh timing tables.",
-            )
-        else:
-            note(
-                "TEST",
-                "Profile the memory fraction",
-                "Record the current --gpu-memory-utilization and allocated KV tokens. On an empty test GPU "
-                "start from the installed default. Increase in small steps only after measuring graph-capture "
-                "and worst-case prefill peaks with a safety margin. Recheck the smallest rank after every step.",
-            )
-            note(
-                "TEST",
-                "Hold model semantics fixed",
-                "Compare prefix caching only on reused histories. "
-                "Measure draft acceptance and verification cost before choosing a speculative method. "
-                "Use the installed engine's own KV profiler for independent requests.",
-            )
+        for item in profile.get("notes", []):
+            note("TEST", item["title"], item["text"])
     level = {"BLOCK": 0, "WAIT": 1, "CHECK": 2, "TEST": 3, "KEEP": 4}
     items.sort(key=lambda x: level[x["level"]])
     data["status"] = {
@@ -1221,8 +1332,6 @@ def recommend(d, opts):
     lead = []
     if items[0]["level"] in ("BLOCK", "WAIT"):
         lead.append(items[0]["text"])
-    if engine.get("profile") == "e2" and allowed:
-        lead.append("Keep E2 as the control.")
     if len(viable) > 1:
         first, second = data["trial_order"][:2]
         lead.append(
@@ -1233,7 +1342,7 @@ def recommend(d, opts):
         lead.append(
             f"Only the {viable[0]:,}-token step remains in the grid. Recheck actual cache allocation."
         )
-    if not fitq and not opts.kv_capacity and allowed:
+    if not kv and not opts.kv_capacity and allowed:
         lead.append("Measure replica KV capacity before the sweep.")
     data["priority"] = " ".join(lead) or items[0]["text"]
     return data
@@ -1322,7 +1431,7 @@ def trial_text(table):
 
 
 def overview(d):
-    a, ram, cpu, disk, engine = d["advice"], d["memory"], d["cpu"], d["storage"], d["engine"]
+    a, ram, cpu, disk = d["advice"], d["memory"], d["cpu"], d["storage"]
     lines = [
         f"{a['clients']} clients × ({a['prompt']:,} prompt + {a['reply']:,} output)   ·   {d['selection']}",
         f"{cpu['model']}   ·   {cpu['cores'] or '?'} cores / {cpu['threads']} threads   ·   "
@@ -1335,16 +1444,17 @@ def overview(d):
     lines.append(
         f"Observed {fmt(d['interval_s'])} s   ·   swap in/out "
         f"{fmt(swap.get('pswpin'), 2)}/{fmt(swap.get('pswpout'), 2)} MiB   ·   "
-        f"host locked {fmt(ram['Mlocked'])} GiB   ·   collector lock allowance {fmt(ram['lock_limit_mib'])} MiB"
+        f"host locked {fmt(ram['Mlocked'])} GiB"
     )
     if "cgroup_limit" in ram:
         lines.append(
             f"Collector cgroup limit {fmt(ram['cgroup_limit'])} GiB   ·   "
             f"remaining charge room {fmt(ram['cgroup_headroom'])} GiB"
         )
+    engine = d.get("engine")
     if engine:
         lines += [
-            f"FitQ {engine['profile']}   ·   TP {engine['tp']}   ·   {engine['clients']} sequences"
+            f"Live engine {engine['profile']}   ·   TP {engine['tp']}   ·   {engine['clients']} sequences"
             f"   ·   batch {engine['batch']}   ·   GPU fraction {fmt(engine['util'], 3)}"
             f"   ·   mixed chunk {engine.get('chunk') or '?'}   ·   adaptive {engine['adaptive']}"
             f"   ·   overlap {engine['overlap']}   ·   row cache {fmt(engine.get('row_gib'))} GiB/rank",
@@ -1448,10 +1558,6 @@ PROTOCOL = (
     "prompt joining active streams. Record t/s, first token, p95 gaps, correctness, errors and "
     "preemptions. Keep the baseline until fresh inputs pass."
 )
-HIST_NOTE = (
-    "Historical EPYC FitQ controls. Gains are specific to this study. Warm combined decode envelope, two "
-    "greedy 512-token runs. TTFT is the slowest cold first token. V2 required custom engine code."
-)
 
 
 def window_row(d):
@@ -1469,7 +1575,7 @@ def window_row(d):
         fmt(d["cpu"].get("psi")),
         fmt(d["memory"].get("io_psi")),
         fmt(d["memory"].get("MemAvailable")),
-        fmt(d["engine"].get("held_gib")),
+        fmt(d["memory"].get("Mlocked")),
         fmt(max(busy) if busy else None),
         " / ".join(fmt(x, 0) for x in rates) or "?",
         fmt(d["probe"].get("p95_us"), 0),
@@ -1481,14 +1587,14 @@ def compare_windows(primary, paths):
     def identity(d):
         by_id = {g["index"]: g for g in d["gpus"]}
         ranks = [(i, by_id[i].get("bus"), by_id[i]["name"]) for i in d["selected"]]
-        return (d["version"], d["host"], d["profile"], ranks, d["storage"]["path"])
+        return (d["version"], d["host"], ranks, d["storage"]["path"])
 
     seen = {primary["utc"]}
     rows = []
     for path in paths:
         other = document(path.expanduser())
         if not other or identity(other) != identity(primary):
-            raise ValueError("Compare captures from the same host, profile, GPU order and storage path")
+            raise ValueError("Compare captures from the same host, GPU order and storage path")
         if other["utc"] in seen:
             raise ValueError("Duplicate comparison timestamp")
         seen.add(other["utc"])
@@ -1523,7 +1629,7 @@ def window_note(d):
     return (
         f"* The primary sample drives the recommendation. GPU traffic and links follow device order {order}. "
         "Active is the ending request count. Output counts generated tokens over the interval. "
-        "CPU and I/O show pressure, RAM is available, lock is verified Engram memory, disk is the busiest device "
+        "CPU and I/O show pressure, RAM is available memory, lock is all locked host memory, disk is the busiest device "
         "before the probe. Compare conditions only. These windows do not control workload or cache state."
     )
 
@@ -1538,8 +1644,16 @@ def html_table(rows):
 
 
 def budget_table(d):
-    unit = "pages/rank" if d["profile"] == "fitq" else "tokens/replica"
-    rows = [["Batch tokens", f"Need ({unit})", "Pool", "Window/client", "Screen"]]
+    kv = (d.get("profile_data") or {}).get("kv")
+    rows = [
+        [
+            "Batch tokens",
+            f"Need ({kv['unit'] if kv else 'tokens/replica'})",
+            "Pool",
+            "Window/client",
+            "Screen",
+        ]
+    ]
     for row in d["advice"]["trials"]:
         rows.append([fmt(row[k], 0) for k in ("batch", "needed", "pool", "limit")] + [row["state"]])
     return rows
@@ -1556,10 +1670,14 @@ BUDGET_NOTE = (
 )
 
 
+def profile_label(d):
+    return d["profile_data"]["name"] + "   " if d.get("profile_data") else ""
+
+
 def report_text(d):
     a = d["advice"]
     out = [
-        f"vLLM calibration  ·  {d['host']}   {d['profile']}   {d['utc'][:19]} UTC",
+        f"vLLM calibration  ·  {d['host']}   {profile_label(d)}{d['utc'][:19]} UTC",
         a["status"].upper(),
         a["priority"],
         "",
@@ -1573,16 +1691,48 @@ def report_text(d):
     out += ["Prefill candidates", *aligned(budget_table(d)), BUDGET_NOTE, "", "Trial order"]
     for i in a["items"]:
         out += [f"[{i['level']}] {i['title']}  {i['text']}"]
-    out += [
-        "",
-        PROTOCOL,
-        "",
-        HIST_NOTE,
-        "Workload      Original        V1        V2    change   Cold TTFT original → V2",
-    ]
-    for name, b, c, v, t, _, u in HISTORY:
-        out.append(f"{name:<12} {b:9.1f} {c:9.1f} {v:9.1f}  {(v / b - 1):+7.1%}    {t:6.2f} → {u:.2f} s")
+    out += ["", PROTOCOL]
+    results = (d.get("profile_data") or {}).get("results")
+    if results:
+        out += ["", results["note"], *aligned([results["columns"], *results["rows"]])]
     return "\n".join(out)
+
+
+def calculator(kv, a, batch):
+    # Only validated whole numbers reach the script.
+    numbers = {k: kv[k] for k in (*KV_INTS, "growing")} | {"pool": int(a["pool"])}
+    choices = "".join(
+        f'<option value="{n}"{" selected" if batch == n else ""}>{n:,}</option>'
+        for n in sorted({*a["batch_grid"], batch})
+    )
+    fields = "".join(
+        f'<label>{name}<input id="{key}" type="number" min="1" value="{int(value)}"></label>'
+        for key, name, value in (
+            ("n", "Clients", a["clients"]),
+            ("p", "Prompt tokens", a["prompt"]),
+            ("r", "Reply tokens", a["reply"]),
+        )
+    )
+    return (
+        f"""<section><h2>KV capacity calculator</h2>
+<p>Try other workloads against {int(a["pool"]):,} {html.escape(kv["unit"])}. Only the result below updates.
+Confirm the actual pool for each batch size.</p><p style="margin:12px 0">{fields}
+<label>Batch tokens<select id="b">{choices}</select></label></p>
+<div id="answer" aria-live="polite"></div><script>
+const kv={json.dumps(numbers)};
+"""
+        + """function calculate(){
+const [n,p,r,batch]=['n','p','r','b'].map(k=>Number(document.getElementById(k).value)),out=document.getElementById('answer');
+out.className='warn';
+if(![n,p,r].every(x=>Number.isInteger(x)&&x>0)||n>kv.max_clients||p+r>kv.max_sequence){
+out.textContent='Use 1–'+kv.max_clients+' clients and at most '+kv.max_sequence.toLocaleString()+' positions per client.';return;}
+const end=Math.min(kv.max_sequence,p+r+kv.lookahead),grow=kv.growing.reduce((t,[w,c])=>t+c*Math.ceil(end/w),0);
+const need=kv.reserved+n*(kv.per_client+grow+kv.sliding_groups*(kv.sliding_extra+Math.ceil(2*batch/kv.sliding_block)));
+const fits=need<=kv.pool;out.className=fits?'':'warn';
+out.textContent=(fits?'Fits this budget':'Over this budget')+' · '+need.toLocaleString()+' needed · '+
+Math.abs(kv.pool-need).toLocaleString()+(fits?' left':' short');}
+document.addEventListener('input',calculate);calculate();</script></section>"""
+    )
 
 
 def report_html(d):
@@ -1615,14 +1765,14 @@ font-variant-numeric:tabular-nums}td,th{font-size:14px;padding:9px 6px;border-bo
 th{color:var(--muted);font-size:12px}.scroll{overflow:auto;margin:10px 0}
 tr.active{background:#e7f5f0}.row{display:grid;grid-template-columns:80px 1fr;gap:10px;border-top:1px solid var(--soft);padding:13px 0}
 .item{padding:7px 0;overflow-wrap:anywhere;font-size:14px}.row small{color:var(--green)}small.WAIT,small.CHECK{color:var(--warn)}
-small.BLOCK{color:#a41a30}.gain{color:var(--green);font-weight:700}.bar{display:inline-block;height:8px;background:#32917f;border-radius:8px}
+small.BLOCK{color:#a41a30}
 .next{background:#e6f2ef;padding:12px 18px;margin:0 0 16px;border-left:4px solid var(--green)}
 .next p{color:var(--fg)}#answer{font-weight:650;color:var(--green);margin-top:8px}#answer.warn{color:#a41a30}select,input{padding:6px;border:1px solid #9bb7b1;border-radius:6px;font:inherit;
 color:var(--fg);background:white;max-width:150px}label{display:inline-grid;gap:5px;margin:0 16px 8px 0;font-size:14px}
 @media(max-width:720px){main{padding:18px 12px}.cards{grid-template-columns:1fr 1fr}.cards div,section{padding:14px}.row{grid-template-columns:1fr;gap:2px}}
 @media print{body{background:white}section,.row{break-inside:avoid}main{padding:0}.scroll{overflow:visible}td,th{font-size:10px;padding:4px}}
 </style><main><header>""",
-        f'<div class="over">vLLM &nbsp; / &nbsp; {esc(d["profile"])} &nbsp; / &nbsp; {esc(d["utc"][:19])} UTC</div>',
+        f'<div class="over">vLLM &nbsp; / &nbsp; {esc(profile_label(d))}{esc(d["utc"][:19])} UTC</div>',
         f"<h1>{esc(d['host'])} · {esc(a['status'])}</h1><p>{esc(overview(d)[0])}</p></header>",
         f'<div class="next"><small>First experiment</small><p>{esc(a["priority"])}</p></div>',
         '<div class="cards">'
@@ -1660,51 +1810,17 @@ color:var(--fg);background:white;max-width:150px}label{display:inline-grid;gap:5
             f"{esc(item['title'])}</h3><p>{esc(item['text'])}</p></div></div>"
         )
     doc.append(f"<p>{esc(PROTOCOL)}</p></section>")
-    if d["profile"] == "fitq":
-        batch = int(d["engine"].get("batch") or 1024)
-        pool = int(a["pool"])
-        choices = "".join(
-            f'<option value="{n}"{" selected" if batch == n else ""}>{n:,}</option>'
-            for n in sorted(set(a["batch_grid"] + [batch]))
-        )
+    profile = d.get("profile_data") or {}
+    if profile.get("kv"):
+        doc.append(calculator(profile["kv"], a, int((d.get("engine") or {}).get("batch") or 1024)))
+    if profile.get("results"):
+        results = profile["results"]
         doc.append(
-            f"""<section><h2>FitQ 1214 · KV capacity calculator</h2>
-<p>Try independent client windows using the 1214 TP3 geometry. This offline illustration uses
-{pool:,} pages per rank. The default step is {batch:,} tokens. Only the result below updates.
-Confirm the actual pool for each step.</p>
-<p style="margin:12px 0"><label>Clients<input id="n" type="number" min="1" max="4" value="{int(a["clients"])}"></label>
-<label>Prompt tokens<input id="p" type="number" min="1" value="{int(a["prompt"])}"></label>
-<label>Reply tokens<input id="r" type="number" min="1" value="{int(a["reply"])}"></label>
-<label>Batch tokens<select id="b">{choices}</select></label></p>
-<div id="answer" aria-live="polite"></div><script>
-const pool={pool};
-"""
-            + """function calculate(){
-const [n,p,r]=['n','p','r'].map(k=>Number(document.getElementById(k).value)),out=document.querySelector('#answer');
-const batch=Number(document.getElementById('b').value);out.className='warn';
-if(![n,p,r].every(x=>Number.isInteger(x)&&x>0)||n>4||p+r>1048576){out.textContent='Use 1–4 clients and at most 1,048,576 positions per client.';return;}
-const end=Math.min(1048576,p+r+16),grow=[64,128,128,128,256,512,512,512].reduce((t,w)=>t+Math.ceil(end/w),0);
-const pages=64+n*(grow+3+43*(3+Math.ceil(2*batch/64)));
-out.className=pages<=pool?'':'warn';
-out.textContent=(pages<=pool?'Fits this page budget':'Over this page budget')+' · '+pages.toLocaleString()+
-' pages needed · '+Math.abs(pool-pages).toLocaleString()+(pages<=pool?' left':' short');}
-document.addEventListener('input',calculate);calculate();</script></section>"""
+            f"<section><h2>Reference results · {esc(profile['name'])}</h2><p>{esc(results['note'])}</p>"
+            + html_table([results["columns"], *results["rows"]])
+            + "</section>"
         )
-    doc.append(
-        "<section><h2>Original → V2 on EPYC</h2><p>" + esc(HIST_NOTE) + '</p><div class="scroll"><table>'
-        "<tr><th>Workload</th><th>Original t/s</th><th>V1 t/s</th><th>V2 t/s</th><th>Gain</th>"
-        "<th>Cold TTFT, seconds</th></tr>"
-    )
-    for name, b, c, v, t, _, u in HISTORY:
-        doc.append(
-            f"<tr><td>{name}</td><td>{b:.1f}</td><td>{c:.1f}</td><td>{v:.1f}</td>"
-            f'<td class="gain"><i class="bar" style="width:{(v / b - 1) * 130:.1f}px"></i> +{v / b - 1:.1%}</td>'
-            f"<td>{t:.2f} → {u:.2f}</td></tr>"
-        )
-    doc.append(
-        "</table></div><p>Reference only. The EPYC long-context test retrieved all twelve labels. "
-        "The separate unassisted edit test passed two of four cases.</p></section></main></html>"
-    )
+    doc.append("</main></html>")
     return "\n".join(doc)
 
 
@@ -1729,16 +1845,14 @@ def indices(value):
 
 WORKLOAD = {
     "clients": (4, bounded(int, 1, 256), "independent histories (default 4)"),
-    "prompt_tokens": (None, bounded(int, 1, 100000000), "per client (stock 4096, FitQ 262144)"),
-    "reply_tokens": (None, bounded(int, 1, 100000000), "per client (stock 512, FitQ 8192)"),
+    "prompt_tokens": (None, bounded(int, 1, 100000000), "per client (default 4096 or the profile's)"),
+    "reply_tokens": (None, bounded(int, 1, 100000000), "per client (default 512 or the profile's)"),
     "model_gib": (None, bounded(float, 0.001, 100000), "total device-resident weights in GiB"),
     "kv_capacity": (
         None,
         bounded(int, 1, 100000000000),
-        "stock full-attention replica KV tokens from the startup profiler",
+        "KV tokens of one replica from the startup log, or the unit a profile defines",
     ),
-    "reserve_gib": (16, bounded(float, 0, 1000000), "minimum host margin for FitQ (16)"),
-    "lend_gib": (25, bounded(float, 0, ROWS), "leave at least this many GiB of FitQ rows reclaimable (25)"),
 }
 
 
@@ -1748,20 +1862,14 @@ def parser():
         allow_abbrev=False,
         description="Survey a Linux NVIDIA rig, plan vLLM trials or score matched runs. "
         "No prompts, server changes or GPU benchmarks.",
-        epilog="Replace HOST with a configured SSH alias. For general vLLM models select "
-        "--profile stock and --storage with the target's actual weight or offload file.",
+        epilog="Replace HOST with a configured SSH alias and point --storage at the target's actual "
+        "weight or offload file.",
     )
     sources = p.add_mutually_exclusive_group()
     sources.add_argument("--ssh", "--host", metavar="HOST", help="SSH alias or user@host, runs from stdin")
     sources.add_argument("--snapshot", type=Path, metavar="JSON", help="recalculate a saved report offline")
     sources.add_argument("--trials", type=Path, metavar="CSV", help="screen paired trial results offline")
     g = p.add_argument_group("collection on the target")
-    g.add_argument(
-        "--profile",
-        choices=("auto", "stock", "fitq"),
-        default="auto",
-        help="auto recognizes the EPYC 1214 FitQ model ID and otherwise uses stock",
-    )
     g.add_argument("--gpus", type=indices, help="comma-separated device indices in rank order")
     g.add_argument("--port", type=bounded(int, 0, 65535), help="vLLM loopback port, 0 to skip HTTP")
     g.add_argument("--storage", help="absolute Linux model path, existing file for direct reads")
@@ -1773,7 +1881,14 @@ def parser():
         action="store_true",
         help="if idle, copy RAM and read 32 MiB + 64 × 4 KiB directly from a local file",
     )
+    g.add_argument("--live", choices=("fitq",), help=argparse.SUPPRESS)
     g = p.add_argument_group("trial workload")
+    g.add_argument(
+        "--profile",
+        metavar="NAME|JSON",
+        help="optional tuning profile for one model or weight format, by bundled name "
+        f"({', '.join(bundled_profiles()) or 'none'}) or file path. Off by default",
+    )
     for field, (_, parse, help_text) in WORKLOAD.items():
         g.add_argument("--" + field.replace("_", "-"), type=parse, help=help_text)
     g = p.add_argument_group("output on this machine")
@@ -1794,7 +1909,7 @@ def remote(opts):
     if not re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*", opts.ssh):
         raise ValueError("Use an SSH alias or user@host without options")
     # Only forward collection parameters. No output paths or nested SSH destinations.
-    args = ["python3", "-IB", "-", "--json", "--profile", opts.profile, "--seconds", str(opts.seconds)]
+    args = ["python3", "-IB", "-", "--json", "--seconds", str(opts.seconds)]
     if opts.port is not None:
         args += ["--port", str(opts.port)]
     if opts.gpus is not None:
@@ -1803,6 +1918,8 @@ def remote(opts):
         args += ["--storage", opts.storage]
     if opts.probe:
         args.append("--probe")
+    if opts.live:
+        args += ["--live", opts.live]
     ssh = [
         "ssh",
         "-T",
@@ -1855,15 +1972,12 @@ def main(argv=None):
     if opts.storage is not None and not opts.storage.startswith("/"):
         p.error("--storage must be an absolute path on the Linux target")
     if (opts.trials or opts.snapshot) and (
-        opts.profile != "auto"
-        or opts.gpus
-        or opts.port is not None
-        or opts.storage
-        or opts.seconds
-        or opts.probe
+        opts.gpus or opts.port is not None or opts.storage or opts.seconds or opts.probe
     ):
         p.error("offline mode does not accept collection options")
-    if opts.trials and (opts.html or opts.compare or any(getattr(opts, k) is not None for k in WORKLOAD)):
+    if opts.trials and (
+        opts.html or opts.compare or opts.profile or any(getattr(opts, k) is not None for k in WORKLOAD)
+    ):
         p.error("--trials accepts only --save and --json for output")
     try:
         if opts.html and opts.save and opts.html.expanduser().resolve() == opts.save.expanduser().resolve():
@@ -1876,18 +1990,25 @@ def main(argv=None):
             summary = trial_text(result)
         else:
             opts.seconds = opts.seconds or 2
+            profile = load_profile(opts.profile) if opts.profile else None
+            if profile and not opts.snapshot:
+                opts.live = profile.get("live")
+                opts.port = profile.get("port") if opts.port is None else opts.port
             if opts.snapshot:
                 result = document(opts.snapshot.expanduser())
             elif opts.ssh:
                 result = remote(opts)
             else:
                 result = capture(opts)
-            if (
-                not isinstance(result, dict)
-                or result.get("version") != 1
-                or result.get("profile") not in ("stock", "fitq")
-            ):
-                raise ValueError("Expected a vllm-calibrate version 1 survey")
+            if not isinstance(result, dict) or result.get("version") != VERSION:
+                raise ValueError(f"Expected a vllm-calibrate version {VERSION} survey")
+            if opts.snapshot and not profile:
+                if result.get("profile_data"):
+                    profile = check_profile(result["profile_data"])
+                elif result.get("profile", "stock") != "stock":
+                    profile = load_profile(str(result["profile"]), saved=True)
+            result["profile"] = profile["name"] if profile else "stock"
+            result["profile_data"] = profile
             saved = result.get("workload", {}) if opts.snapshot else {}
             for key, (fallback, parse, _) in WORKLOAD.items():
                 value = getattr(opts, key)
@@ -1898,8 +2019,6 @@ def main(argv=None):
                     else:
                         value = parse(str(value))
                 setattr(opts, key, value)
-            if result["profile"] == "fitq" and opts.kv_capacity is not None:
-                raise ValueError("FitQ uses hybrid pages. Omit --kv-capacity for this profile.")
             result["workload"] = {k: getattr(opts, k) for k in WORKLOAD}
             if opts.compare:
                 result["other_windows"] = compare_windows(result, opts.compare)
