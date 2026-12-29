@@ -54,7 +54,7 @@ For a memory-first experiment on this stack, try protecting 32 GiB. This leaves 
 
 ### Adaptive 12-hour study
 
-The [qualification protocol](https://github.com/PabloEckardt/vllm-calibrate/blob/main/benchmarks/qualification.md) tests four independent 256K clients at several footprints. It prints an offline plan by default. Do not execute or schedule a live study until the operator requests it. During an authorized run, use the measured RAM budget, a fixed reference, the pressure checks and the recovery window. Label partial references. Report paired throughput and the smallest tested footprint meeting each threshold. Withhold decisions for incomplete runs or too few matched trials.
+The [qualification protocol](https://github.com/PabloEckardt/vllm-calibrate/blob/main/benchmarks/qualification.md) tests four independent 256K clients at several footprints. It prints an offline plan by default. Do not execute or schedule a live study until the operator requests it. During an authorized run, use the measured RAM budget, a fixed reference, the pressure checks and the recovery window. Label partial references. Report the smallest passing footprint for each target together with the reasons others failed. A pass covers wall throughput, per-client generation speed, first token and pauses. Treat `too noisy` and `needs 3 pairs` as no decision. After an early stop, use only the decisions the report still gives, and check that the log ends with a `restored` event.
 
 ## Sanity checks for a new machine
 

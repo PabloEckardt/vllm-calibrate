@@ -29,9 +29,17 @@ CLOCK = time.monotonic
 LIB = ctypes.CDLL(None, use_errno=True)
 
 
-def require(check, reason):
+class Discard(RuntimeError):
+    """This trial is unusable. The server and holder are still as expected."""
+
+
+class Unsettled(Discard):
+    """Other activity on the host or server spoiled the trial."""
+
+
+def require(check, reason, kind=RuntimeError):
     if not check:
-        raise RuntimeError(reason)
+        raise kind(reason)
 
 
 def api(route, data=None, *, timeout=90):
@@ -98,11 +106,12 @@ def check_pressure(current, initial, staging=False):
         and cpu < 10
         and swap == initial[-1],
         f"Host pressure or swap activity {avail:.2f} {free:.2f} {mem} {io} {cpu}",
+        Unsettled,
     )
 
 
 def guard(base, initial, staging=False):
-    require(not build_active(), "Wait for active Rust builds to finish")
+    require(not build_active(), "Wait for active Rust builds to finish", Unsettled)
     check_pressure(health(), initial, staging)
     now = metrics()
     require(
@@ -113,6 +122,7 @@ def guard(base, initial, staging=False):
             for k in ("request_success_total", "prompt_tokens_total", "generation_tokens_total")
         ),
         "Server activity detected",
+        Unsettled,
     )
 
 
@@ -210,7 +220,9 @@ def verified_hold(holder, target):
 def host_room(holder, target):
     held = verified_hold(holder, target)
     goal = residency_goal(target)
-    require(health()[0] + held >= MIN_AVAILABLE + goal, "Insufficient margin to keep this residency")
+    require(
+        health()[0] + held >= MIN_AVAILABLE + goal, "Insufficient margin to keep this residency", Unsettled
+    )
     return held
 
 
@@ -224,7 +236,7 @@ def stage(tables, target, base, initial, holder):
     # A production host may have ample MemAvailable yet still swap when Linux
     # has to reclaim clean pages in a burst. Require actual unused pages too.
     deficit = sum(t.mask(0, end).count(0) * PAGE for t, end in zip(tables, ends))
-    require(health()[1] >= deficit / G + 4, "Wait for missing rows plus 4 GiB of free pages")
+    require(health()[1] >= deficit / G + 4, "Wait for missing rows plus 4 GiB of free pages", Unsettled)
     guard(base, initial)
     try:
         with ThreadPoolExecutor(6) as pool:
@@ -336,6 +348,7 @@ def prepare(tables, target, holder):
         require(
             abs(now - residency_goal(target)) < 0.05,
             "Failed to establish requested residency",
+            Unsettled,
         )
     return now
 
@@ -428,13 +441,15 @@ def streams(prompts, limits, timeout, mixed, keys):
             if mixed and i == 3:
                 for event in started[:3]:
                     require(event.wait(timeout), "Missing stream before join")
-                require(not any(job.done() for job in jobs), "An incumbent finished before the join")
+                require(not any(job.done() for job in jobs), "An incumbent finished before the join", Discard)
                 barrier = threading.Barrier(1)
             jobs.append(pool.submit(request, tokens, limits[i], barrier, timeout, started[i], keys[i]))
         rows = [job.result() for job in jobs]
     if mixed:
         require(
-            all(ts[0] <= rows[3][0] < ts[-1] for _, ts, *_ in rows[:3]), "No three-stream overlap at join"
+            all(ts[0] <= rows[3][0] < ts[-1] for _, ts, *_ in rows[:3]),
+            "No three-stream overlap at join",
+            Discard,
         )
     return rows
 
@@ -451,7 +466,7 @@ def measure(tables, seed, n, limit, count, label, *, variant=None, mixed=False, 
         evict_tail(tables, label, base, initial)
     pre = report_residency(tables)
     if label != "observe":
-        require(abs(pre - residency_goal(label)) < 0.05, "Residency drift")
+        require(abs(pre - residency_goal(label)) < 0.05, "Residency drift", Unsettled)
     guard(base, initial)
     reads = workers()
     rows = streams(prompts, limits, timeout, mixed, keys)
@@ -511,7 +526,8 @@ def measure(tables, seed, n, limit, count, label, *, variant=None, mixed=False, 
             join_ttft_ms=round((rows[3][1][0] - join) * 1000, 3),
         )
     try:
-        check_pressure(end_health, initial)
+        # A 256K prefill can raise I/O pressure by itself. The study settles before its next trial.
+        check_pressure(end_health, initial, staging=variant is not None)
     except RuntimeError:
         entry["valid"] = False
         print(json.dumps(entry), flush=True)
@@ -526,7 +542,7 @@ def measure(tables, seed, n, limit, count, label, *, variant=None, mixed=False, 
         and not last["num_requests_waiting"]
     )
     print(json.dumps(entry), flush=True)
-    require(entry["valid"], f"Build activity or counter mismatch {delta}")
+    require(entry["valid"], f"Build activity or counter mismatch {delta}", Unsettled)
     return entry
 
 

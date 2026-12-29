@@ -27,6 +27,14 @@ PHASES = (
 TOTAL = sum(m for _, m, _ in PHASES) * 60
 STOP = TOTAL - PHASES[-1][1] * 60
 TARGETS = (0.99, 0.95, 0.90)
+# Demonstration limits relative to the reference. The survey tool's trial scorer
+# uses the same first-token and p95 limits.
+MAX_TTFT = 1.15
+MAX_GAP95 = 1.10
+MAX_GAP99 = 1.50
+MIN_PAIRS = 3
+# Live planning keeps this much spare so small memory changes cannot evict the reference level.
+HEADROOM = 2
 
 
 @dataclass(frozen=True)
@@ -39,7 +47,7 @@ class Room:
     swap: float = 0
     group_spare: float = math.inf
 
-    def ceiling(self, reserve, ram=None):
+    def ceiling(self, reserve, ram=None, spare=0):
         """Only verified protected pages are added back to MemAvailable."""
         if not all(
             math.isfinite(x) and x >= 0
@@ -63,9 +71,9 @@ class Room:
             0,
             min(
                 FULL,
-                self.available + self.held - self.swap - reserve - deduction,
-                self.resident + self.free - 4,
-                self.resident + self.group_spare - reserve,
+                self.available + self.held - self.swap - reserve - deduction - spare,
+                self.resident + self.free - 4 - spare,
+                self.resident + self.group_spare - reserve - spare,
             ),
         )
 
@@ -135,8 +143,40 @@ def comparisons(rows, reference):
     return paired
 
 
-def ratio(pairs):
-    return median(a["wall_tps"] / b["wall_tps"] for a, b in pairs)
+def ratio(pairs, field="wall_tps"):
+    return median(a[field] / b[field] for a, b in pairs)
+
+
+def stream_tps(row):
+    """Typical client's generation rate, free of time spent waiting for its own first token."""
+    return median(row["per_client_tps"])
+
+
+def verdict(pairs, target):
+    """Explain whether one level meets one target. Only "pass" is a decision."""
+    if len(pairs) < MIN_PAIRS:
+        return f"needs {MIN_PAIRS} pairs"
+    if not all(a["recalled"] == a["clients"] and b["recalled"] == b["clients"] for a, b in pairs):
+        return "recall miss"
+    failed = []
+    if ratio(pairs) < target:
+        failed.append("wall")
+    if median(stream_tps(a) / stream_tps(b) for a, b in pairs) < target:
+        failed.append("stream")
+    for name, field, limit in (
+        ("first token", "ttft_ms", MAX_TTFT),
+        ("p95 pause", "gap95_ms", MAX_GAP95),
+        ("p99 pause", "gap99_ms", MAX_GAP99),
+    ):
+        if ratio(pairs, field) > limit:
+            failed.append(name)
+    if failed:
+        return "fail: " + ", ".join(failed)
+    # Levels use different filler. A 1% question needs pairs that agree within 1%.
+    speeds = [a["wall_tps"] / b["wall_tps"] for a, b in pairs]
+    if max(speeds) - min(speeds) > 1 - target + 1e-9:
+        return "too noisy"
+    return "pass"
 
 
 def shortlist(points, rows, phase):
@@ -193,6 +233,7 @@ class Job:
     k: int
     clients: int
     kind: str = "fresh"
+    attempt: int = 0
 
     def estimate(self):
         # Includes tokenization, accounting and a margin for a long prefill.
@@ -213,8 +254,22 @@ def shapes(phase, r):
     return [(256, 4, "fresh")]
 
 
-def schedule(points, rows, now, run, skip):
-    """Use cumulative deadlines. Never start a batch on borrowed recovery time."""
+def staging(level, previous):
+    """Estimated seconds to reach a level. An unknown starting point counts as empty."""
+    if level == previous:
+        return 0
+    start = bench.residency_goal(previous) if previous else 0
+    return 20 + 1.35 * max(0, bench.residency_goal(level) - start)
+
+
+def schedule(points, rows, now, run, skip, *, done=lambda phase: None, settle=lambda level=None: None):
+    """Use cumulative deadlines. Never start a batch on borrowed recovery time.
+
+    A discarded trial is retried once with new filler. Trials which could no
+    longer be matched with the reference in their round are skipped. ``settle``
+    waits for a quiet host, and for enough room when given a level.
+    """
+    reference = points[0]
     cutoff = PHASES[0][1] * 60
     previous = None
     for phase, minutes, _ in PHASES[1:-1]:
@@ -227,10 +282,13 @@ def schedule(points, rows, now, run, skip):
             if phase == "quad" and r >= 3:
                 # After three passes, include the adaptive long-context finalist.
                 extras = [p for p in shortlist(points, rows, "long") if p not in selected]
-                order = [points[0], *extras, *[p for p in order if p != points[0]]]
+                order = [reference, *extras, *[p for p in order if p != reference]]
+            seed = round_index(phase, r)
+            measured = defaultdict(set)
+            lost = set()
             for level in order:
-                for k, clients, kind in shapes(phase, r):
-                    seed = round_index(phase, r)
+                for work in shapes(phase, r):
+                    k, clients, kind = work
                     job = Job(phase, level, seed, k, clients, kind)
                     if kind == "replay" and not (
                         rows
@@ -240,46 +298,91 @@ def schedule(points, rows, now, run, skip):
                     ):
                         continue
                     # A partial round may never compare against a different baseline seed.
-                    warm = (
-                        0
-                        if level == previous
-                        else 20
-                        + max(
-                            0,
-                            bench.residency_goal(level) - (bench.residency_goal(previous) if previous else 0),
-                        )
-                        * 1.35
-                    )
-                    if now() + warm + job.estimate() > cutoff:
-                        skip(job, "budget")
+                    if work in lost:
+                        skip(job, "no reference")
                         continue
-                    row = run(job, cutoff)
-                    if row is None:
-                        skip(job, "headroom")
-                        if level == points[0]:
-                            raise RuntimeError("Reference no longer fits. Stopping before changing baseline.")
-                        continue
-                    rows.append(row)
-                    previous = level
-                    count += 1
+                    reason = "budget"
+                    short = None
+                    for attempt in range(2):
+                        job = Job(phase, level, seed, k, clients, kind, attempt)
+                        settle(short)
+                        cost = staging(level, previous) + job.estimate()
+                        # Reserve time for the other half of the first pair too.
+                        partner = 0
+                        if level != reference and reference not in measured[work]:
+                            partner = staging(reference, level) + job.estimate()
+                        elif level == reference and not measured[work] and len(order) > 1:
+                            partner = 20 + job.estimate()
+                        if now() + cost + partner > cutoff:
+                            skip(job, reason)
+                            break
+                        try:
+                            # Overruns borrow from later phases, never from recovery.
+                            row = run(job, min(STOP, now() + 1.5 * cost + 60))
+                        except bench.Discard as exc:
+                            reason = f"discarded: {str(exc).strip().splitlines()[-1]}"
+                            skip(job, reason)
+                            previous = None
+                            # A replay needs its own first exposure, so it cannot use new filler.
+                            if kind == "replay":
+                                break
+                            continue
+                        if row is None:
+                            skip(job, "headroom")
+                            if level != reference:
+                                break
+                            if attempt:
+                                raise RuntimeError(
+                                    "Reference no longer fits. Stopping before changing baseline."
+                                )
+                            # Give a brief dip in free memory time to pass.
+                            reason, short, previous = "headroom", level, None
+                            continue
+                        rows.append(row)
+                        measured[work].add(level)
+                        previous = level
+                        count += 1
+                        break
+                    if level == reference and reference not in measured[work]:
+                        lost.add(work)
             if not count:
                 break
+        done(phase)
 
 
 def round_index(phase, r):
     return 1000 * (1 + next(i for i, p in enumerate(PHASES) if p[0] == phase)) + r
 
 
-def report(rows, reference, *, complete=True):
+def report(rows, reference, *, complete=True, phases=None, restored=True):
+    """Summarize all pairs. After an early stop, decide only from finished phases."""
     pairs = comparisons(rows, reference)
+    finished = {p for p, *_ in PHASES} if complete else set(phases or ())
+    decidable = comparisons([r for r in rows if r["phase"] in finished], reference)
+    quad = {
+        level: items
+        for (work, level), items in decidable.items()
+        if work == (256, 4, "fresh") and level != reference
+    }
     out = [
         f"# FitQ results relative to {bench.residency_goal(reference):.2f} GiB",
-        "Completed run" if complete else "Incomplete run. Qualification withheld.",
+        "Completed run"
+        if complete
+        else (
+            f"Stopped early. Decisions use only finished phases: {', '.join(p for p, *_ in PHASES if p in finished)}."
+            if quad
+            else "Stopped early, before the four-client 256K phase finished. Qualification withheld."
+        ),
         "Full table reference"
         if reference == "full"
         else "Partial reference. Full table performance is unknown.",
+        *(
+            ()
+            if restored
+            else ("**The original protection was not restored. Inspect the live session first.**",)
+        ),
         "",
-        "Input | Clients | Trial | GiB | Pairs | Wall t/s | Decode t/s | Paired loss | Loss range | TTFT s | p95 / p99 gap ms | Reads MiB | Recall",
+        "Input | Clients | Trial | GiB | Pairs | Wall t/s | Client t/s | Paired loss | Loss range | TTFT s | p95 / p99 gap ms | Reads MiB | Recall",
         "---|---:|---|---:|---:|---:|---:|---:|---|---:|---|---:|---:",
     ]
     for (work, level), items in sorted(
@@ -294,7 +397,7 @@ def report(rows, reference, *, complete=True):
         p, c, kind = work
         out.append(
             f"{p}K | {c} | {kind} | {bench.residency_goal(level):.2f} | {len(items)} | "
-            f"{mid('wall_tps'):.2f} | {mid('decode_tps'):.2f} | {median(losses):+.2f}% | "
+            f"{mid('wall_tps'):.2f} | {median(stream_tps(a) for a, _ in items):.2f} | {median(losses):+.2f}% | "
             f"{min(losses):+.2f} to {max(losses):+.2f}% | {mid('ttft_ms') / 1000:.2f} | "
             f"{mid('gap95_ms'):.1f} / {mid('gap99_ms'):.1f} | {mid('reads_mib'):.1f} | {recall}/{len(items) * c}"
         )
@@ -311,20 +414,34 @@ def report(rows, reference, *, complete=True):
             "",
         ]
     )
-    for threshold in TARGETS:
-        candidates = []
-        for (work, level), items in pairs.items():
-            if (
-                complete
-                and work == (256, 4, "fresh")
-                and level != reference
-                and len(items) >= 3
-                and all(a["recalled"] == b["recalled"] == 4 for a, b in items)
-                and ratio(items) >= threshold
+    if quad:
+        ordered = sorted(quad, key=bench.residency_goal, reverse=True)
+        results = {t: {level: verdict(quad[level], t) for level in ordered} for t in TARGETS}
+        out.append("GiB | Pairs | " + " | ".join(f"{t:.0%}" for t in TARGETS))
+        out.append("---:|---:|" + "|".join("---" for _ in TARGETS))
+        for level in ordered:
+            cells = " | ".join(results[t][level] for t in TARGETS)
+            out.append(f"{bench.residency_goal(level):.2f} | {len(quad[level])} | {cells}")
+        out.append("")
+        for t in TARGETS:
+            passing = [bench.residency_goal(level) for level in ordered if results[t][level] == "pass"]
+            line = f"- {t:.0%} target: " + (
+                f"{min(passing):.2f} GiB is the smallest passing footprint" if passing else "no decision"
+            )
+            if passing and any(
+                results[t][level].startswith("fail") and bench.residency_goal(level) > min(passing)
+                for level in ordered
             ):
-                candidates.append(bench.residency_goal(level))
-        choice = f"{min(candidates):.2f} GiB" if candidates else "insufficient passing data"
-        out.append(f"- {threshold:.0%} of reference wall throughput — {choice}")
+                line += ". A larger footprint failed, so treat this as noise until repeated"
+            out.append(line)
+        out.append(
+            f"\nA pass needs {MIN_PAIRS} matched pairs with every key recalled, wall and per-client generation "
+            f"speed at the target, first token within {MAX_TTFT:.0%}, p95 pause within {MAX_GAP95:.0%} and p99 "
+            f"pause within {MAX_GAP99:.0%} of the reference. Paired wall speeds must also agree to within the "
+            "loss being judged."
+        )
+    else:
+        out.append("No decision. No finished phase has matched four-client 256K trials.")
     if rows and all("nonfile_gib" in r and "swapped_gib" in r for r in rows):
         out.extend(
             [
@@ -366,11 +483,27 @@ def main():
         if args.execute:
             cli.error("Cannot execute during offline analysis")
         with args.report.open(encoding="utf8") as stream:
-            header = json.loads(next(stream))
-            records = [json.loads(line) for line in stream]
-            rows = [r for r in records if r.get("event") == "result"]
-        complete = {"restored", "finished"}.issubset({r["event"] for r in records})
-        print(report(rows, header["reference"], complete=complete))
+            lines = [line for line in stream if line.strip()]
+        try:
+            json.loads(lines[-1])
+        except (IndexError, ValueError):
+            # A killed runner can leave one partial line.
+            lines = lines[:-1]
+        if not lines:
+            cli.error("No complete records")
+        header, *records = map(json.loads, lines)
+        rows = [r for r in records if r["event"] == "result"]
+        events = {r["event"] for r in records}
+        phases = [r["phase"] for r in records if r["event"] == "phase"]
+        print(
+            report(
+                rows,
+                header["reference"],
+                complete={"restored", "finished"} <= events,
+                phases=phases,
+                restored="restored" in events,
+            )
+        )
     elif not args.execute:
         total = args.ram_gib if args.ram_gib is not None else 251.5
         overhead = args.overhead_gib if args.overhead_gib is not None else 45

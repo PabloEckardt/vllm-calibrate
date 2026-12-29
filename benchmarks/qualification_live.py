@@ -4,6 +4,7 @@ import fcntl
 import json
 import math
 import multiprocessing
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -12,6 +13,11 @@ import time
 import traceback
 
 import engram as bench
+
+# Setup sends these before any protection changes. A recall miss here would void every decision.
+PREFLIGHT = ((4, 1), (32, 4), (256, 1))
+MAX_DISTURBED = 3
+SETTLE_SECONDS = 1800
 
 
 def group_spare(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
@@ -65,24 +71,73 @@ def recovery():
     return status.returncode == 0
 
 
-def helper(root, until, *args):
+def helper(root, until, *args, log):
+    """Run the session helper so that a closing terminal can neither stop it nor break its output."""
     left = until - time.monotonic()
     bench.require(left > 1, "No session adjustment time remaining")
-    subprocess.run(
-        ["/usr/bin/python3", "-IB", str(root / "e2_lock_session.py"), *args],
-        cwd=root,
-        timeout=left,
-        check=True,
-        stdin=subprocess.DEVNULL,
-    )
+    with log.open("ab") as output:
+        subprocess.run(
+            ["/usr/bin/python3", "-IB", str(root / "e2_lock_session.py"), *args],
+            cwd=root,
+            timeout=left,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def keep_output(path):
+    """Send stdout and stderr to a file if their terminal or pipe is gone."""
+    for fd in (1, 2):
+        try:
+            os.write(fd, b"\n")
+        except OSError:
+            file = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.dup2(file, fd)
+            os.close(file)
+
+
+class Signals:
+    """Turn the first hangup, termination or Ctrl-C into one exception.
+
+    Later signals never interrupt restoration. Signals the caller chose to
+    ignore, as nohup does for hangups, stay ignored.
+    """
+
+    def __init__(self, console):
+        self.console = console
+        self.armed = True
+        self.old = {}
+
+    def __enter__(self):
+        for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            if signal.getsignal(number) != signal.SIG_IGN:
+                self.old[number] = signal.signal(number, self.receive)
+        return self
+
+    def __exit__(self, *_):
+        for number, action in self.old.items():
+            signal.signal(number, action)
+
+    def receive(self, number, frame):
+        if self.armed:
+            self.armed = False
+            raise KeyboardInterrupt(f"Stopping after {signal.Signals(number).name}")
+        keep_output(self.console)
 
 
 def run_child(conn, fn):
     try:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        conn.send((True, fn()))
-    except BaseException:
-        conn.send((False, traceback.format_exc()))
+        # The parent alone decides when this client stops.
+        os.setsid()
+        for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(number, signal.SIG_DFL)
+        conn.send((None, fn()))
+    except BaseException as exc:
+        kind = next((k for k in (bench.Unsettled, bench.Discard) if isinstance(exc, k)), RuntimeError)
+        conn.send((kind, traceback.format_exc()))
     finally:
         conn.close()
 
@@ -102,9 +157,12 @@ def bounded(fn, seconds, monitor=None):
                 raise TimeoutError("Trial deadline reached")
             if monitor is not None:
                 monitor()
-        ok, value = recv.recv()
-        if not ok:
-            raise RuntimeError(value)
+        try:
+            error, value = recv.recv()
+        except EOFError:
+            raise RuntimeError("Benchmark client exited unexpectedly") from None
+        if error is not None:
+            raise error(value)
         return value
     finally:
         recv.close()
@@ -134,6 +192,8 @@ def run_job(q, job, args, tables, holder, identity, workers, initial):
         return None
     # Same task, answer key and length across levels, independent filler per level.
     variant = f"{args.seed}:{job.k}:{job.clients}:{job.level}"
+    if job.attempt:
+        variant += f":retry{job.attempt}"
     result = bench.measure(
         tables,
         job.seed,
@@ -151,10 +211,27 @@ def run_job(q, job, args, tables, holder, identity, workers, initial):
     )
 
 
+def preflight(args, holder, identity, workers, tables, k, clients, initial):
+    """One recall check at the current residency. It changes no protection and evicts nothing."""
+    bench.MIN_AVAILABLE = args.reserve_gib
+    bench.require(owner(holder) == identity and bench.workers().keys() == workers, "Owner or workers changed")
+    return bench.measure(
+        tables,
+        900,
+        k * 1024,
+        1024,
+        clients,
+        "observe",
+        variant=f"{args.seed}:{k}:{clients}:preflight",
+        timeout=2400,
+    )
+
+
 def restore(q, args, tables, holder, identity, original, auto, end):
     """Restore the previous manual target or the production auto policy."""
     bench.require(owner(holder) == identity, "Owner changed. Do not adjust a replacement session.")
     goal = "158" if auto else str(original)
+    log = args.out / "helper.log"
     try:
         # Leave at least 15 minutes for the helper and independent verification.
         seconds = end - time.monotonic() - 900
@@ -164,10 +241,10 @@ def restore(q, args, tables, holder, identity, original, auto, end):
             except (RuntimeError, TimeoutError) as exc:
                 print("Warm-up deferred. Trying the pressure-aware helper.", exc, file=sys.stderr)
         bench.require(owner(holder) == identity, "Owner changed while warming")
-        helper(args.engine_dir, end - 300, "lock", *(() if auto else ("--gib", goal)))
+        helper(args.engine_dir, end - 300, "lock", *(() if auto else ("--gib", goal)), log=log)
     finally:
         if auto and owner(holder) == identity and not recovery():
-            helper(args.engine_dir, end - 60, "resume")
+            helper(args.engine_dir, end - 60, "resume", log=log)
     bench.require(owner(holder) == identity and recovery() == auto, "Policy recovery incomplete")
     held = bench.verified_hold(holder, "full")
     if not auto:
@@ -211,7 +288,7 @@ def execute(args, q):
         room = snapshot(q, tables, holder)
         original = int(room.held)
         bench.require(room.held > 0 and (auto or original == room.held), "Unsupported initial hold")
-        cap = room.ceiling(args.reserve_gib, args.ram_gib)
+        cap = room.ceiling(args.reserve_gib, args.ram_gib, spare=q.HEADROOM)
         points = q.levels(cap)
         bench.require(len(points) > 1, "Need two safe levels")
         print(q.describe(cap), flush=True)
@@ -230,29 +307,89 @@ def execute(args, q):
             def skip(job, reason):
                 log(dict(event="skip", reason=reason, **vars(job)))
 
-            def monitor():
+            def monitor(initial):
                 health = bench.health()
                 # Staging and long prefill generate their own I/O pressure.
                 bench.check_pressure(health, initial, staging=True)
                 bench.require(
-                    health[0] >= args.reserve_gib and not bench.build_active(), "Load changed mid-trial"
+                    health[0] >= args.reserve_gib and not bench.build_active(),
+                    "Load changed mid-trial",
+                    bench.Unsettled,
                 )
                 bench.require(owner(holder) == identity, "Holder changed mid-trial")
 
-            def run(job, cutoff):
+            disturbed = 0
+            polls = 1
+
+            def settle(level=None):
+                """Wait for an idle server and a calm host, and for room when given a level."""
+                nonlocal polls
+                begin = now()
+                calm = 0
+                last = None
+                while now() < q.STOP:
+                    bench.require(bench.workers().keys() == workers, "Workers changed")
+                    health = bench.health()
+                    try:
+                        bench.require(not bench.build_active(), "Rust build running", bench.Unsettled)
+                        bench.check_pressure(health, last or health)
+                        busy = bench.metrics()
+                        bench.require(
+                            health[0] >= args.reserve_gib
+                            and not busy["num_requests_running"]
+                            and not busy["num_requests_waiting"],
+                            "Server busy or memory low",
+                            bench.Unsettled,
+                        )
+                        if level is not None:
+                            space = snapshot(q, tables, holder).ceiling(args.reserve_gib, args.ram_gib)
+                            bench.require(
+                                space >= bench.residency_goal(level), "Level does not fit", bench.Unsettled
+                            )
+                        calm += 1
+                    except (bench.Unsettled, OSError) as exc:
+                        calm = 0
+                        reason = exc
+                    last = health
+                    if calm >= polls:
+                        polls = 1
+                        return
+                    if calm == 0 and now() - begin > SETTLE_SECONDS:
+                        raise RuntimeError(f"Host did not settle: {reason}")
+                    time.sleep(5)
+
+            def run(job, limit):
+                nonlocal disturbed, polls
                 log(dict(event="start", **vars(job)))
-                remaining = min(q.STOP, cutoff) - now()
-                result = bounded(
-                    lambda: run_job(q, job, args, tables, holder, identity, workers, initial),
-                    min(remaining, 2700),
-                    monitor,
-                )
+                # Compare swap and pressure with this trial's own start, not the start of the study.
+                initial = bench.health()
+                try:
+                    result = bounded(
+                        lambda: run_job(q, job, args, tables, holder, identity, workers, initial),
+                        min(limit - now(), 2700),
+                        lambda: monitor(initial),
+                    )
+                except (bench.Discard, TimeoutError) as exc:
+                    polls = 4
+                    if isinstance(exc, bench.Unsettled):
+                        disturbed += 1
+                        if disturbed >= MAX_DISTURBED:
+                            raise RuntimeError(f"{disturbed} disturbed trials in a row. Stopping.") from exc
+                    if isinstance(exc, TimeoutError):
+                        raise bench.Discard("Trial deadline reached") from exc
+                    raise
                 if result:
+                    disturbed = 0
                     log(result)
+                    if result["recalled"] < result["clients"]:
+                        print(f"Recall miss at {job.level} GiB, {job.k}K × {job.clients}", flush=True)
                 return result
 
-            def interrupt(signum, frame):
-                raise KeyboardInterrupt("Restoring after interrupt")
+            phases = []
+
+            def done(phase):
+                phases.append(phase)
+                log(dict(event="phase", phase=phase))
 
             log(
                 dict(
@@ -268,33 +405,59 @@ def execute(args, q):
                     seed=args.seed,
                 )
             )
-            complete = False
-            old = signal.signal(signal.SIGTERM, interrupt)
-            try:
-                bench.require(owner(holder) == identity, "Unexpected owner")
-                helper(args.engine_dir, start + 1800, "lock", "--gib", "1")
-                bench.require(
-                    bench.verified_hold(holder, "full") == 1 and not recovery(), "Manual hold failed"
-                )
-                q.schedule(points, rows, now, run, skip)
-                log(dict(event="finished", observations=len(rows)))
-                complete = True
-            except BaseException as exc:
-                log(dict(event="interrupted", reason=type(exc).__name__))
-                raise
-            finally:
-                signal.signal(signal.SIGTERM, old)
-                try:
-                    restored = restore(
-                        q, args, tables, holder, identity, original, auto, start + q.TOTAL - 60
+            complete = restored = False
+            with Signals(args.out / "console.log") as signals:
+                for k, clients in PREFLIGHT:
+                    settle()
+                    initial = bench.health()
+                    seconds = 1.5 * q.Job("setup", points[0], 900, k, clients).estimate() + 60
+                    check = bounded(
+                        lambda k=k, clients=clients, initial=initial: preflight(
+                            args, holder, identity, workers, tables, k, clients, initial
+                        ),
+                        seconds,
+                        lambda initial=initial: monitor(initial),
                     )
-                    log(restored)
-                    print(restored, flush=True)
-                except BaseException:
-                    complete = False
-                    log(dict(event="restore_failed"))
+                    log(dict(check, event="preflight"))
+                    bench.require(
+                        check["recalled"] == clients,
+                        f"Recall check failed at {k}K × {clients}. Nothing was changed. "
+                        "Check the prompt and model before starting a study.",
+                    )
+                try:
+                    bench.require(owner(holder) == identity, "Unexpected owner")
+                    helper(args.engine_dir, start + 1800, "lock", "--gib", "1", log=args.out / "helper.log")
+                    bench.require(
+                        bench.verified_hold(holder, "full") == 1 and not recovery(), "Manual hold failed"
+                    )
+                    q.schedule(points, rows, now, run, skip, done=done, settle=settle)
+                    log(dict(event="finished", observations=len(rows)))
+                    complete = True
+                    signals.armed = False
+                except BaseException as exc:
+                    signals.armed = False
+                    log(dict(event="interrupted", reason=f"{type(exc).__name__}: {exc}"[-500:]))
                     raise
                 finally:
-                    (args.out / "report.md").write_text(
-                        q.report(rows, points[0], complete=complete), encoding="utf8"
-                    )
+                    keep_output(args.out / "console.log")
+                    try:
+                        outcome = restore(
+                            q, args, tables, holder, identity, original, auto, start + q.TOTAL - 60
+                        )
+                        log(outcome)
+                        restored = True
+                        print(outcome, flush=True)
+                    except BaseException:
+                        log(dict(event="restore_failed"))
+                        raise
+                    finally:
+                        (args.out / "report.md").write_text(
+                            q.report(
+                                rows,
+                                points[0],
+                                complete=complete and restored,
+                                phases=phases,
+                                restored=restored,
+                            ),
+                            encoding="utf8",
+                        )
