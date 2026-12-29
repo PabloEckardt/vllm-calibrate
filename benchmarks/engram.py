@@ -23,6 +23,7 @@ M = 1 << 20
 PAGE = 4096
 MODEL = "deepseek-v4.1-flash-1214-fitq"
 LIMITS = (98305581056, 98308272128)
+LEVELS = ("1", "32", "64", "96", "128", "158")
 CLOCK = time.monotonic
 LIB = ctypes.CDLL(None, use_errno=True)
 
@@ -153,6 +154,26 @@ class Table:
             require(len(os.pread(self.fd, size, offset)) == size, "Short read")
 
 
+def residency_goal(target):
+    if target == "full":
+        return sum(LIMITS) / G
+    require(target in LEVELS, "Unsupported residency")
+    return int(target)
+
+
+def boundaries(target):
+    if target == "full":
+        return LIMITS
+    return (residency_goal(target) * G // 2,) * 2
+
+
+def evict_tail(tables, target, base, initial):
+    for t, lo in zip(tables, boundaries(target)):
+        if lo < t.end:
+            guard(base, initial)
+            os.posix_fadvise(t.fd, lo, t.end - lo, os.POSIX_FADV_DONTNEED)
+
+
 def host_room(holder, target):
     held = 0
     if holder is not None:
@@ -165,25 +186,23 @@ def host_room(holder, target):
             "fitq-v2-tables.service" in Path(f"/proc/{pid}/cgroup").read_text()
             and actual == size == info["resident"] == info["mapped_locked"] == sum(info["shards"])
             and len(info["shards"]) == 2
-            and max(info["shards"]) <= 79 * G
+            and all(0 <= size <= limit for size, limit in zip(info["shards"], boundaries(target)))
             and abs(time.time() - info["at"]) < 120,
             "Holder unverified or outside expected range",
         )
         held = size / G
-    goal = sum(LIMITS) / G if target == "full" else 158
+    goal = residency_goal(target)
     require(health()[0] + held >= 16 + goal, "Insufficient margin to keep this residency")
     return held
 
 
 def stage(tables, target, base, initial, holder):
-    # Only clean file cache above the approved 79 GiB per shard is eligible.
+    # Leave half the requested working set in each shard.
     held = host_room(holder, target)
     print(json.dumps(dict(held=held)), flush=True)
-    ends = LIMITS if target == "full" else (79 * G, 79 * G)
-    if target == "158":
-        for t, lo in zip(tables, ends):
-            guard(base, initial)
-            os.posix_fadvise(t.fd, lo, t.end - lo, os.POSIX_FADV_DONTNEED)
+    ends = boundaries(target)
+    if target != "full":
+        evict_tail(tables, target, base, initial)
     # A production host may have ample MemAvailable yet still swap when Linux
     # has to reclaim clean pages in a burst. Require actual unused pages too.
     deficit = sum(t.mask(0, end).count(0) * PAGE for t, end in zip(tables, ends))
@@ -253,6 +272,24 @@ def workers():
     return found
 
 
+def worker_memory(pids):
+    """Snapshot cgroup v2 costs separately from the model file cache."""
+    groups = {Path(f"/proc/{pid}/cgroup").read_text().strip() for pid in pids}
+    if len(groups) != 1:
+        return {}
+    group = groups.pop()
+    if not group.startswith("0::/") or group == "0::/" or "\n" in group:
+        return {}
+    root = Path("/sys/fs/cgroup") / group[4:]
+    try:
+        stats = dict(line.split() for line in (root / "memory.stat").read_text().splitlines())
+        swap = int((root / "memory.swap.current").read_text())
+        used = sum(int(stats[k]) for k in ("anon", "shmem", "kernel"))
+        return dict(nonfile_gib=round(used / G, 4), swapped_gib=round(swap / G, 4))
+    except (OSError, KeyError):
+        return {}
+
+
 def report_residency(tables):
     return round(sum(t.resident() for t in tables) / G, 5)
 
@@ -279,7 +316,7 @@ def prepare(tables, target, holder):
     )
     if target != "observe":
         require(
-            abs(now - (158 if target == "158" else sum(LIMITS) / G)) < 0.05,
+            abs(now - residency_goal(target)) < 0.05,
             "Failed to establish requested residency",
         )
     return now
@@ -353,13 +390,11 @@ def measure(tables, seed, n, limit, count, label):
     base = metrics()
     guard(base, initial)
     prompts = [prompt(seed, i, n) for i in range(count)]
-    if label == "158":
-        guard(base, initial)
-        for t in tables:
-            os.posix_fadvise(t.fd, 79 * G, t.end - 79 * G, os.POSIX_FADV_DONTNEED)
+    if label in LEVELS:
+        evict_tail(tables, label, base, initial)
     pre = report_residency(tables)
     if label != "observe":
-        require(abs(pre - (158 if label == "158" else sum(LIMITS) / G)) < 0.05, "Residency drift")
+        require(abs(pre - residency_goal(label)) < 0.05, "Residency drift")
     guard(base, initial)
     reads = workers()
     barrier = threading.Barrier(count)
@@ -403,6 +438,7 @@ def measure(tables, seed, n, limit, count, label):
         output_hash=[x[3] for x in rows],
         mem_psi=end_health[2],
         cpu_psi=end_health[4],
+        **worker_memory(after),
     )
     try:
         check_pressure(end_health, initial)
@@ -428,7 +464,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--holder", type=Path, help="Live V2 lock status for headroom accounting")
     p.add_argument("--tables", type=Path, required=True)
-    p.add_argument("--stage", choices=["observe", "158", "full"], default="observe")
+    p.add_argument("--stage", choices=["observe", *LEVELS, "full"], default="observe")
     p.add_argument(
         "--allow-cache-change",
         action="store_true",

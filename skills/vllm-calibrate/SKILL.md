@@ -17,7 +17,7 @@ Start with the user's workload and the target server. Keep production available.
 
 ## Engram residency
 
-For a RAM tradeoff, distinguish the verified lock from resident lookup pages and worker cache hits. Compare first-token latency, wall and decode throughput, pauses and worker disk reads. Separate first exposure and repeated prompts. A new KV salt can force prefill while the worker row cache stays warm. The [reference notes](references/fitq-v2.md) include a measured 158 GiB example. The repository's separate live benchmark changes cache state and sends requests. Use it only for an explicitly authorized experiment on an idle matching deployment.
+For a RAM tradeoff, distinguish the verified lock from resident lookup pages and worker cache hits. Compare first-token latency, wall and decode throughput, pauses and worker disk reads. Separate first exposure and repeated prompts. A new KV salt can force prefill while the worker row cache stays warm. The [reference notes](references/fitq-v2.md) include measurements from 1 through 158 GiB. For minimum-RAM questions, report starting and ending residency, other container memory, existing swap and the launcher's available-memory threshold. Distinguish a smaller cache on a running server from a cold start on a smaller machine. The repository's separate live benchmark changes cache state and sends requests. Use it only for an explicitly authorized experiment on an idle matching deployment.
 
 ## Interpret and validate
 

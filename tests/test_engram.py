@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "benchmarks"))
 import engram as bench  # noqa: E402
 import summarize_engram as analysis  # noqa: E402
+import summarize_sweep as sweep  # noqa: E402
 
 
 def sample(label, seed=1):
@@ -121,6 +122,73 @@ class Comparison(unittest.TestCase):
                 ]
             )
         self.assertAlmostEqual(next(analysis.summaries(rows))["wall_loss"], 50)
+
+
+class Sweep(unittest.TestCase):
+    def test_published_sweep(self):
+        rows = list(sweep.from_csv(ROOT / "benchmarks" / "engram-sweep.csv"))
+        self.assertEqual(len(rows), 48)
+        data = list(sweep.summarize(rows))
+        self.assertEqual(len(data), 12)
+        self.assertEqual([r["n"] for r in data], [3] * 6 + [1] * 6)
+        self.assertTrue(all(s["matched"] == s["n"] and s["replay_reads"] == 0 for s in data))
+        self.assertEqual(
+            [round(s["loss"], 2) for s in data],
+            [2.52, 3.76, 7.06, 5.29, 9.32, 8.09, 0.90, 3.26, 5.45, 8.07, 9.23, 13.17],
+        )
+        self.assertEqual(round(data[-1]["after"], 2), 1.81)
+
+    def test_half_per_shard(self):
+        self.assertEqual(sweep.LEVELS, tuple(reversed(bench.LEVELS)))
+        for level in bench.LEVELS:
+            amount = int(level) * bench.G // 2
+            self.assertEqual(bench.boundaries(level), (amount, amount))
+            with (
+                patch.object(bench, "guard"),
+                patch.object(bench.os, "posix_fadvise", create=True) as advise,
+                patch.object(bench.os, "POSIX_FADV_DONTNEED", 4, create=True),
+            ):
+                tables = [SimpleNamespace(fd=i, end=end) for i, end in enumerate(bench.LIMITS)]
+                bench.evict_tail(tables, level, {}, [])
+                self.assertEqual(
+                    [call.args for call in advise.call_args_list],
+                    [(i, amount, end - amount, 4) for i, end in enumerate(bench.LIMITS)],
+                )
+        self.assertEqual(bench.boundaries("full"), bench.LIMITS)
+        for bad in ("-1", "0", "184", "observe"):
+            with self.assertRaises(RuntimeError):
+                bench.boundaries(bad)
+
+    def test_sweep_requires_consecutive_pairs(self):
+        row = dict(sample("158"), label="64", before_gib=64, after_gib=64.3, nonfile_gib=30, swapped_gib=2)
+        replay = dict(row, wall_tps=128, wall_s=4, ttft_ms=1000)
+        result = next(sweep.summarize([row, replay]))
+        self.assertAlmostEqual(result["loss"], 20)
+        self.assertAlmostEqual(result["extra"], 600)
+        for fault in (
+            [row],
+            [row, replay] * 2,
+            [row, dict(replay, seed=2)],
+            [row, dict(replay, label="32")],
+            [row, dict(replay, before_gib=65)],
+            [row, dict(replay, swapped_gib=-1)],
+        ):
+            with self.assertRaises(ValueError):
+                list(sweep.summarize(fault))
+
+    def test_accounting_excludes_regular_cache(self):
+        def contents(p):
+            if p.name == "cgroup":
+                return "0::/user.slice/test"
+            self.assertEqual(p.parent, Path("/sys/fs/cgroup/user.slice/test"))
+            if p.name == "memory.stat":
+                return (
+                    f"anon {28 * bench.G}\nshmem {2 * bench.G}\nkernel {bench.G // 2}\nfile {10 * bench.G}\n"
+                )
+            return str(3 * bench.G)
+
+        with patch.object(Path, "read_text", contents):
+            self.assertEqual(bench.worker_memory(["123", "456"]), dict(nonfile_gib=30.5, swapped_gib=3))
 
 
 class Guard(unittest.TestCase):

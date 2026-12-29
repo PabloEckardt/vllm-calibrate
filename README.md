@@ -83,10 +83,13 @@ On the shared EPYC server, evicting 25.11 GiB of Engram rows cost about **2–2.
 
 [Read the paired 158 vs 183.11 GiB study](benchmarks/README.md) or [inspect the individual measurements](benchmarks/engram-epyc.csv). The study measures prompt latency, streaming gaps, generation throughput and worker storage reads. It separates new inputs from repeated ones and includes a full-RAM repeat as a control. These data apply to one custom FitQ server.
 
+The [lower-RAM sweep](benchmarks/low-ram.md) extends the test down to 1 GiB of resident Engram rows. It reports first-request and repeat performance at six footprints, the container's other RAM and the separate startup requirement. The 1 GiB figure describes cached rows at the start of a request on an already loaded server.
+
 Recompute the results with no server or GPU from the checkout root.
 
 ```sh
 python3 -IB "$PWD/benchmarks/summarize_engram.py"
+python3 -IB "$PWD/benchmarks/summarize_sweep.py"
 ```
 
 The separate live benchmark sends synthetic requests and can change the residency of two model files when explicitly enabled. The standard CLI and its optional read probe never perform those experiments.

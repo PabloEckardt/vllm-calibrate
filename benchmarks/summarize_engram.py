@@ -39,29 +39,32 @@ def load_csv(path):
             yield row
 
 
+def validate_observation(row, expected):
+    if any(not math.isfinite(row[k]) or row[k] < 0 for k in INTS + FLOATS):
+        raise ValueError("Invalid measurements")
+    if any(row[k] for k in ("preempt", "prefix", "swap_out")):
+        raise ValueError("Expected zero preemptions, KV hits and swap writes")
+    if abs(row["before_gib"] - expected) >= 0.05:
+        raise ValueError("Starting residency outside tolerance")
+    if not all(
+        row[k] > 0 for k in ("wall_s", "wall_tps", "decode_tps", "clients", "output", "prompt", "ttft_ms")
+    ):
+        raise ValueError("Missing timed data")
+    if not math.isclose(row["wall_tps"] * row["wall_s"], row["output"] * row["clients"], rel_tol=0.0001):
+        raise ValueError("Throughput does not match elapsed time")
+    hashes = row["output_hash"].split()
+    if len(hashes) != row["clients"] or not all(
+        len(h) == 64 and all(c in "0123456789abcdef" for c in h) for h in hashes
+    ):
+        raise ValueError("Invalid output fingerprints")
+
+
 def pair_trials(rows):
     pairs = {}
     for row in rows:
-        if any(not math.isfinite(row[k]) or row[k] < 0 for k in INTS + FLOATS):
-            raise ValueError("Invalid measurements")
-        if any(row[k] for k in ("preempt", "prefix", "swap_out")):
-            raise ValueError("Expected zero preemptions, KV hits and swap writes")
         if row["label"] not in ("full", "158"):
             raise ValueError("Unknown treatment")
-        expected = 158 if row["label"] == "158" else 196613853184 / 2**30
-        if abs(row["before_gib"] - expected) >= 0.05:
-            raise ValueError("Starting residency outside tolerance")
-        if not all(
-            row[k] > 0 for k in ("wall_s", "wall_tps", "decode_tps", "clients", "output", "prompt", "ttft_ms")
-        ):
-            raise ValueError("Missing timed data")
-        if not math.isclose(row["wall_tps"] * row["wall_s"], row["output"] * row["clients"], rel_tol=0.0001):
-            raise ValueError("Throughput does not match elapsed time")
-        hashes = row["output_hash"].split()
-        if len(hashes) != row["clients"] or not all(
-            len(h) == 64 and all(c in "0123456789abcdef" for c in h) for h in hashes
-        ):
-            raise ValueError("Invalid output fingerprints")
+        validate_observation(row, 158 if row["label"] == "158" else 196613853184 / 2**30)
         key = tuple(row[k] for k in ("clients", "prompt", "output", "seed"))
         group = pairs.setdefault(key, {})
         if row["label"] in group:
