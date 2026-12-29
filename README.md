@@ -77,6 +77,20 @@ The probe defers on observed serving traffic, uncertain counters for a detected 
 
 The historical control was already a custom DeepSeek 1214 FitQ stack. On EPYC, the four-client warm 4K combined decode rate went from 173.42 to 171.44 to 247.63 tokens/s across original, V1 and V2. V1 made more cache space usable. V2 also changed reductions, overlap, speculative width and mixed scheduling. Ordinary vLLM arguments cover only a subset. The [study and comparison protocol](skills/vllm-calibrate/references/fitq-v2.md) distinguish portable trials from work requiring a matching engine fork. No percentage is predicted for another machine.
 
+## Engram memory benchmark
+
+On the shared EPYC server, evicting 25.11 GiB of Engram rows cost about **2–2.5% end-to-end throughput** by workload when the reduced run saw the input first. Repeated single-client prompts saw little change. Leaving those rows reclaimable lets the OS keep them hot when memory is available.
+
+[Read the paired 158 vs 183.11 GiB study](benchmarks/README.md) or [inspect the individual measurements](benchmarks/engram-epyc.csv). The study measures prompt latency, streaming gaps, generation throughput and worker storage reads. It separates new inputs from repeated ones and includes a full-RAM repeat as a control. These data apply to one custom FitQ server.
+
+Recompute the results with no server or GPU from the checkout root.
+
+```sh
+python3 -IB "$PWD/benchmarks/summarize_engram.py"
+```
+
+The separate live benchmark sends synthetic requests and can change the residency of two model files when explicitly enabled. The standard CLI and its optional read probe never perform those experiments.
+
 ## Screen measured experiments
 
 The following example uses **synthetic data** to demonstrate why a candidate with better throughput but longer stream pauses can lose.

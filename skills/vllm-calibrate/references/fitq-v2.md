@@ -23,6 +23,12 @@ Each warm number is the median of two greedy 512-token trials. Subtract one toke
 6. Test long independent contexts, cache misses during other disk activity, increasingly concurrent traffic and a real editing task. Watch first-token time, p95 gaps, request counts, preemptions, swap activity, read latency and hardware errors. EPYC recovered all twelve lookup labels but missed two of four unassisted Pi edits. A capacity pass alone cannot prove quality. Restore the saved baseline on failed validation.
 7. Treat the 158 GiB protected Engram target as a later shared-host policy. It leaves about 25 GiB of lookup rows reclaimable. Count resident and locked pages only once. The helper can have a 183.11 GiB locking allowance even when it holds zero pages. This was not the source of the V2 throughput numbers.
 
+## How much does reclaimable Engram RAM cost?
+
+In a [paired residency experiment](https://github.com/PabloEckardt/vllm-calibrate/tree/main/benchmarks), the same running V2 server started each request with 183.11 or 158 GiB of lookup pages in memory. With 158 GiB first, median paired end-to-end loss was 2.48% at 4K input and 2.26% at 16K for one client. First-token delays rose by 54 and 172 ms. At 4K, the median longest streaming pause grew from 28 to 94 ms. Replaying other inputs at 158 GiB after a full-residency run cost less than 0.2% either way for one client. Four-client output fingerprints differed, limiting causal interpretation. Each workload had three pairs per order.
+
+Keep the 158 GiB protection target on this shared host. Allow the OS to retain unlocked pages in spare RAM and release them under load. Compare actual resident bytes, worker storage reads and stream pauses before raising a lock target. A KV cache miss can still hit the worker row cache. The study excludes concurrent builds and sustained disk contention. Validate on the intended deployment before adjusting its policy.
+
 ## Sanity checks for a new machine
 
 - Collect an idle snapshot and another during normal inference. The PCIe ceiling is the negotiated line rate after encoding in one direction. Telemetry samples real traffic. Neither gives a measured end-to-end GPU collective bandwidth. Check the selected GPUs' NUMA nodes, rank order and link stability. Exclude unrelated devices.
