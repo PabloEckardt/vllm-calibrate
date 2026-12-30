@@ -55,6 +55,10 @@
   "live": "fitq",
   "notes": [
     {
+      "title": "Check Engram residency for four 256K inputs",
+      "text": "On the tested E2 host, a 158 GiB start retained 99.84% median wall speed versus 179 GiB. All five pairs met 95% speed and latency thresholds. Only 90% passed the consistency rule. The worst losses at 64 and 32 GiB were 16.34% and 35.36%. Compare matched runs within the host budget before reducing protection. Budget separately for startup and cache growth."
+    },
+    {
       "title": "FitQ V1 capacity experiment",
       "text": "Compare 2,048 and 1,024 prefill rows at a context that fits both. Only on the matching fork, qualify 128 MiB tiles, compact sparse indexing, cohort admission and a 3,840 MiB KV pool per rank. Profile peak memory before increasing utilization."
     },

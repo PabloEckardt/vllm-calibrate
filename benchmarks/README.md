@@ -6,6 +6,8 @@ How does serving speed change when 25.11 GiB of lookup data falls out of RAM? Th
 
 See the [lower-RAM sweep](low-ram.md) for the cost of going below 158 GiB, including the server memory required outside the Engram tables.
 
+For four simultaneous 256K prompts, use the [later qualification results](fitq-v2-ram.md). That study compared against a 179 GiB start. Keep its results separate from the full-residency control below.
+
 ## First exposure at 158 GiB
 
 With the **158 GiB condition first**, three pairs per workload gave the following results. The workers issued storage reads on every first exposure at 158 GiB. The full-residency run repeated that input with fresh KV state. This order includes the effect of warming the worker caches. The reverse order tests the effect of seeing the same prompt again when memory is reduced.

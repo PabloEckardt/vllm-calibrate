@@ -2,6 +2,8 @@
 
 This is a protocol and an opt-in runner. The [earlier six-level measurements](low-ram.md) cover an already loaded model and much shorter prompts. They do not establish the performance of four 256K agents.
 
+See the [completed EPYC study and operating recommendations](fitq-v2-ram.md). Run `python3 -IB benchmarks/summarize_qualification.py` from the checkout root to replay the derived four-client comparisons offline.
+
 ## Preview on any computer
 
 From the checkout root, use Python 3.10 or later. No arguments prints an offline plan. Neither of these previews contacts a host or reads a model.

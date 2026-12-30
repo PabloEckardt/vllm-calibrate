@@ -466,6 +466,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(plan["trials"][2]["needed"], 64432)
         self.assertEqual(plan["hold_target_gib"], 158)
         self.assertIn("live configuration as the control", str(plan))
+        self.assertIn("99.84% median wall speed versus 179 GiB", str(plan))
         self.assertEqual(vc.recommend(fitq(), options(kv_capacity=39063))["status"], "Resolve blockers")
 
     def test_host_budget_not_double_counted(self):

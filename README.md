@@ -113,7 +113,8 @@ One profile is bundled. `--profile fitq` covers a DeepSeek V4.1 Flash checkpoint
 - [FitQ case study](skills/vllm-calibrate/references/fitq-v2.md): what changed between builds and what may transfer.
 - [Engram memory benchmark](benchmarks/README.md): on that server, evicting 25.11 GiB of lookup rows cost about 2–2.5% of end-to-end throughput when the reduced run saw the input first. Recompute it offline with `python3 -IB benchmarks/summarize_engram.py`. The separate live benchmark sends requests and can change what is cached, so run it only on an idle, matching server.
 - [Lower-RAM sweep](benchmarks/low-ram.md): the same server with 158 GiB down to 1 GiB of resident lookup rows, plus the memory it needs besides those rows. Recompute it with `python3 -IB benchmarks/summarize_sweep.py`.
-- [Adaptive 12-hour study](benchmarks/qualification.md): a planned test of four 256K clients, sized to available RAM. No results are published yet. Preview the plan for a smaller machine offline with `python3 -IB benchmarks/qualification.py --ram-gib 128 --overhead-gib 45`. Running it live changes a server's memory protection and needs its operator's explicit approval.
+- [FitQ V2 RAM results for four 256K clients](benchmarks/fitq-v2-ram.md) show 99.84% median wall throughput retained at 158 GiB versus 179 GiB. All five matched pairs met the 95% speed and latency thresholds. Only 90% passed the additional consistency check. Replay the comparisons offline with `python3 -IB benchmarks/summarize_qualification.py`.
+- [Adaptive 12-hour protocol](benchmarks/qualification.md) sizes the study to available RAM. Preview the plan for a smaller machine offline with `python3 -IB benchmarks/qualification.py --ram-gib 128 --overhead-gib 45`. Running it live changes a server's memory protection and needs its operator's explicit approval.
 
 ## Rank measured trials
 

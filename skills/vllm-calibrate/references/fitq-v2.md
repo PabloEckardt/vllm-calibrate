@@ -44,7 +44,13 @@ The production protection target on this shared host is 158 GiB. Allow the OS to
 
 The [six-level follow-up](https://github.com/PabloEckardt/vllm-calibrate/blob/main/benchmarks/low-ram.md) reached 1 GiB of resident lookup rows at request start. A 16K request grew that to 1.81 GiB. The server also held about 30.6 GiB outside regular file cache and had 3.8 GiB in swap. The deployment's launcher checks for more than 130 GiB available before startup. Account for launch checks, actual peaks, OS use, other workloads and the pressure reserve separately. The lock protects a minimum while the host has room. It places no upper bound on file residency.
 
-For a memory-first experiment on this stack, try protecting 32 GiB. This leaves 126 GiB more reclaimable than the current policy. The median end-to-end penalty for a fresh 4K prompt compared with its own immediate replay was 9.32% there. The single 16K example took 1.06 s longer than replay. At 1 GiB the corresponding extra time was 1.62 s. Verify long contexts, concurrency and disk pressure before changing production policy.
+For a short-prompt experiment on this stack, 32 GiB is a candidate. This leaves 126 GiB more reclaimable than the current policy. The median end-to-end penalty for a fresh 4K prompt compared with its own immediate replay was 9.32% there. The single 16K example took 1.06 s longer than replay. At 1 GiB the corresponding extra time was 1.62 s. Verify long contexts, concurrency and disk pressure before changing production policy.
+
+### Four independent 256K clients
+
+On the matching EPYC stack, keep the 158 GiB production target when the host has room. In the completed study, a 158 GiB start retained 99.84% median wall speed relative to 179 GiB. Five of five pairs met the 95% speed and latency checks and four met 99%. A 9.83 percentage point spread limited formal qualification to 90%. A 64 GiB start retained 96.64% at the median but lost up to 16.34%. The 32 GiB repeats lost up to 35.36%.
+
+Use the [matched results](../../../benchmarks/fitq-v2-ram.md) for workload-specific advice. Treat 179 GiB as reference residency only. Keep the live memory guard and validate the actual service margin. A planning ceiling below 158 GiB does not imply that a smaller footprint preserves performance.
 
 ### Answering a RAM question
 
